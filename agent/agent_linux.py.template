@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""
+Security Policy Compliance Checker — Linux Agent
+Agent Version: 1.0.0
+
+This script was generated for a specific device registration and already
+contains that device's credentials below. It only ever talks to the
+backend URL configured at generation time, and only reads local system
+configuration — it does not modify anything on this host.
+
+Run it with:  python3 agent_linux.py
+Stop it with: Ctrl+C
+
+Some checks (password/shadow file details, service status) need root to
+read accurately. Run with sudo for a complete scan; without sudo, those
+individual checks will report a WARNING instead of failing the whole run.
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+
+# ---------------------------------------------------------------------------
+# Device configuration (injected at download time)
+# ---------------------------------------------------------------------------
+DEVICE_ID = "__DEVICE_ID__"
+TOKEN = "__TOKEN__"
+BACKEND_URL = "__BACKEND_URL__".rstrip("/")
+AGENT_VERSION = "1.0.0"
+HEARTBEAT_INTERVAL_SECONDS = 5
+
+
+# ---------------------------------------------------------------------------
+# HTTP helpers (stdlib only — no external dependencies required)
+# ---------------------------------------------------------------------------
+def _request(method, path, body=None):
+    url = f"{BACKEND_URL}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", f"Bearer {TOKEN}")
+    req.add_header("X-Device-Id", DEVICE_ID)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        print(f"[!] HTTP {e.code} on {path}: {e.read().decode(errors='ignore')}")
+        return None
+    except urllib.error.URLError as e:
+        print(f"[!] Could not reach backend at {BACKEND_URL}: {e.reason}")
+        return None
+
+
+def run_cmd(cmd):
+    """Run a shell command, return (stdout, returncode). Never raises."""
+    try:
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
+        return result.stdout.strip(), result.returncode
+    except Exception:
+        return "", -1
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+def check(check_id, category, title, severity, status, expected="", actual="", remediation="", reference=""):
+    return {
+        "check_id": check_id, "category": category, "title": title, "severity": severity,
+        "status": status, "expected": expected, "actual": actual,
+        "remediation": remediation, "reference": reference,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Authentication checks
+# ---------------------------------------------------------------------------
+def check_password_complexity():
+    out, _ = run_cmd("grep -E '^(minlen|dcredit|ucredit|lcredit)' /etc/security/pwquality.conf 2>/dev/null")
+    minlen_match = re.search(r"minlen\s*=\s*(\d+)", out)
+    minlen = int(minlen_match.group(1)) if minlen_match else 0
+    status = "pass" if minlen >= 12 else ("warn" if minlen >= 8 else "fail")
+    return check("AUTH-01", "Authentication", "Password complexity policy", "high", status,
+                  expected="minlen >= 12 in pwquality.conf", actual=f"minlen={minlen or 'not set'}",
+                  remediation="Set 'minlen = 12' and credit rules in /etc/security/pwquality.conf",
+                  reference="CIS 5.4.1 / NIST IA-5")
+
+
+def check_password_expiration():
+    out, _ = run_cmd("grep -E '^PASS_MAX_DAYS' /etc/login.defs")
+    m = re.search(r"(\d+)", out)
+    days = int(m.group(1)) if m else 99999
+    status = "pass" if 0 < days <= 90 else "fail"
+    return check("AUTH-02", "Authentication", "Password expiration policy", "medium", status,
+                  expected="PASS_MAX_DAYS <= 90", actual=f"PASS_MAX_DAYS={days}",
+                  remediation="Set PASS_MAX_DAYS to 90 or less in /etc/login.defs",
+                  reference="CIS 5.4.1 / NIST IA-5")
+
+
+def check_account_lockout():
+    out, rc = run_cmd("grep -rE 'pam_faillock|pam_tally2' /etc/pam.d/common-auth /etc/pam.d/system-auth 2>/dev/null")
+    status = "pass" if out else "fail"
+    return check("AUTH-03", "Authentication", "Account lockout threshold", "high", status,
+                  expected="pam_faillock or pam_tally2 configured", actual=("configured" if out else "not found"),
+                  remediation="Add pam_faillock with deny=5 to the PAM auth stack",
+                  reference="CIS 5.4.2 / NIST AC-7")
+
+
+def check_root_login():
+    out, _ = run_cmd("grep -E '^\\s*PermitRootLogin' /etc/ssh/sshd_config")
+    disabled = bool(re.search(r"PermitRootLogin\s+no", out, re.IGNORECASE))
+    status = "pass" if disabled else "fail"
+    return check("AUTH-04", "Authentication", "Direct root login disabled", "critical", status,
+                  expected="PermitRootLogin no", actual=(out or "not set (defaults to yes on many distros)"),
+                  remediation="Set 'PermitRootLogin no' in /etc/ssh/sshd_config and reload sshd",
+                  reference="CIS 5.2.10 / NIST AC-6")
+
+
+def check_empty_passwords():
+    if not is_root():
+        return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", "warn",
+                      actual="Could not read /etc/shadow (requires root)",
+                      remediation="Re-run the agent with sudo for a definitive result.",
+                      reference="CIS 5.2.9 / NIST IA-5")
+    out, _ = run_cmd("awk -F: '($2 == \"\") {print $1}' /etc/shadow")
+    status = "pass" if not out else "fail"
+    return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", status,
+                  expected="No accounts with blank password field", actual=(out or "none found"),
+                  remediation="Lock accounts with empty passwords: passwd -l <user>",
+                  reference="CIS 5.2.9 / NIST IA-5")
+
+
+def check_uid0_accounts():
+    out, _ = run_cmd("awk -F: '($3 == 0) {print $1}' /etc/passwd")
+    accounts = [a for a in out.splitlines() if a]
+    status = "pass" if accounts == ["root"] else "fail"
+    return check("AUTH-06", "Authentication", "No unauthorized UID 0 accounts", "critical", status,
+                  expected="Only 'root' has UID 0", actual=", ".join(accounts) or "none",
+                  remediation="Investigate and remove/change UID of any non-root account with UID 0",
+                  reference="CIS 6.2.9 / NIST AC-6")
+
+
+# ---------------------------------------------------------------------------
+# Network checks
+# ---------------------------------------------------------------------------
+def check_firewall():
+    out, _ = run_cmd("ufw status 2>/dev/null || firewall-cmd --state 2>/dev/null")
+    active = "active" in out.lower() or "running" in out.lower()
+    if not out:
+        out, _ = run_cmd("iptables -L | head -1")
+        active = bool(out)
+    status = "pass" if active else "fail"
+    return check("NET-01", "Network", "Host firewall enabled", "critical", status,
+                  expected="ufw/firewalld active or iptables rules present", actual=(out[:120] or "no firewall detected"),
+                  remediation="Enable ufw (ufw enable) or firewalld (systemctl enable --now firewalld)",
+                  reference="CIS 3.5 / NIST SC-7")
+
+
+def check_open_ports():
+    out, _ = run_cmd("ss -tuln 2>/dev/null | tail -n +2")
+    lines = [l for l in out.splitlines() if l.strip()]
+    count = len(lines)
+    status = "pass" if count <= 6 else ("warn" if count <= 12 else "fail")
+    return check("NET-02", "Network", "Minimal open listening ports", "high", status,
+                  expected="<= 6 listening sockets for a hardened host", actual=f"{count} listening sockets",
+                  remediation="Disable or firewall off services not required for this host's role",
+                  reference="CIS 9.1 / NIST CM-7")
+
+
+def check_ssh_protocol():
+    out, _ = run_cmd("sshd -T 2>/dev/null | grep -iE 'ciphers|macs'")
+    weak = bool(re.search(r"(arcfour|des|md5|cbc)", out, re.IGNORECASE))
+    status = "fail" if weak else "pass"
+    return check("NET-03", "Network", "SSH protocol hardened", "high", status,
+                  expected="No weak ciphers/MACs (arcfour, DES, MD5, CBC)", actual=(out[:150] or "sshd -T unavailable"),
+                  remediation="Restrict Ciphers/MACs in sshd_config to modern algorithms (chacha20, aes-gcm, hmac-sha2)",
+                  reference="CIS 5.2 / NIST SC-8")
+
+
+def check_ssh_password_auth():
+    out, _ = run_cmd("grep -E '^\\s*PasswordAuthentication' /etc/ssh/sshd_config")
+    enabled = bool(re.search(r"PasswordAuthentication\s+yes", out, re.IGNORECASE))
+    status = "warn" if enabled else "pass"
+    return check("NET-04", "Network", "SSH password authentication restricted", "medium", status,
+                  expected="PasswordAuthentication no (key-based auth preferred)", actual=(out or "not set"),
+                  remediation="Disable password auth and enforce SSH keys, or pair with MFA",
+                  reference="CIS 5.2.4 / NIST IA-2")
+
+
+def check_insecure_services():
+    out, _ = run_cmd("systemctl is-active telnet.socket rsh.socket rlogin.socket 2>/dev/null")
+    active = "active" in out
+    status = "fail" if active else "pass"
+    return check("NET-05", "Network", "Insecure legacy services disabled", "high", status,
+                  expected="telnet/rsh/rlogin inactive", actual=(out or "inactive"),
+                  remediation="systemctl disable --now telnet.socket rsh.socket rlogin.socket",
+                  reference="CIS 2.1 / NIST CM-7")
+
+
+# ---------------------------------------------------------------------------
+# Logging checks
+# ---------------------------------------------------------------------------
+def check_audit_logging():
+    out, rc = run_cmd("systemctl is-active auditd 2>/dev/null")
+    status = "pass" if out.strip() == "active" else "fail"
+    return check("LOG-01", "Logging", "Audit logging service enabled", "high", status,
+                  expected="auditd active", actual=(out or "inactive/not installed"),
+                  remediation="Install and enable auditd: systemctl enable --now auditd",
+                  reference="CIS 4.1.1 / NIST AU-2")
+
+
+def check_auth_logs():
+    for path in ("/var/log/auth.log", "/var/log/secure"):
+        if os.path.exists(path):
+            return check("LOG-02", "Logging", "Authentication events are logged", "high", "pass",
+                          expected="auth.log or secure exists and is being written", actual=path,
+                          remediation="", reference="CIS 4.1.3 / NIST AU-2")
+    return check("LOG-02", "Logging", "Authentication events are logged", "high", "fail",
+                  expected="auth.log or secure present", actual="not found",
+                  remediation="Ensure rsyslog/journald is configured to capture authentication events",
+                  reference="CIS 4.1.3 / NIST AU-2")
+
+
+def check_log_rotation():
+    exists = os.path.exists("/etc/logrotate.conf") or os.path.exists("/etc/logrotate.d")
+    status = "pass" if exists else "fail"
+    return check("LOG-03", "Logging", "Log rotation and retention configured", "medium", status,
+                  expected="logrotate configured", actual=("configured" if exists else "not found"),
+                  remediation="Install logrotate and set retention to >= 90 days",
+                  reference="CIS 4.2 / NIST AU-11")
+
+
+def check_log_permissions():
+    path = "/var/log/auth.log" if os.path.exists("/var/log/auth.log") else "/var/log/secure"
+    if not os.path.exists(path):
+        return check("LOG-04", "Logging", "Log file permissions restricted", "medium", "warn",
+                      actual="No standard auth log found to inspect", remediation="",
+                      reference="CIS 4.2.4 / NIST AU-9")
+    mode = oct(os.stat(path).st_mode)[-3:]
+    world_readable = mode[-1] not in ("0",)
+    status = "fail" if world_readable else "pass"
+    return check("LOG-04", "Logging", "Log file permissions restricted", "medium", status,
+                  expected="Not world-readable (mode xx0)", actual=f"{path} mode={mode}",
+                  remediation=f"chmod o-rwx {path}", reference="CIS 4.2.4 / NIST AU-9")
+
+
+# ---------------------------------------------------------------------------
+# System checks
+# ---------------------------------------------------------------------------
+def check_updates():
+    out, _ = run_cmd("apt list --upgradable 2>/dev/null | grep -v '^Listing' || dnf check-update 2>/dev/null | grep -vE '^$|Last metadata'")
+    pending = len([l for l in out.splitlines() if l.strip()])
+    status = "pass" if pending == 0 else ("warn" if pending <= 5 else "fail")
+    return check("SYS-01", "System", "System is fully patched", "critical", status,
+                  expected="0 pending security updates", actual=f"{pending} pending package updates",
+                  remediation="Run the distribution's package manager update/upgrade routine",
+                  reference="CIS 1.1 / NIST SI-2")
+
+
+def check_unnecessary_services():
+    out, _ = run_cmd("systemctl list-units --type=service --state=running --no-legend 2>/dev/null | wc -l")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        count = 0
+    status = "pass" if count <= 25 else ("warn" if count <= 40 else "fail")
+    return check("SYS-02", "System", "No unnecessary services running", "medium", status,
+                  expected="<= 25 running services on a minimal host", actual=f"{count} running services",
+                  remediation="Audit `systemctl list-units --type=service` and disable what isn't needed",
+                  reference="CIS 2.2 / NIST CM-7")
+
+
+def check_sensitive_permissions():
+    if not os.path.exists("/etc/shadow"):
+        return check("SYS-03", "System", "Sensitive file permissions restricted", "high", "error",
+                      actual="/etc/shadow not found", remediation="", reference="CIS 6.1 / NIST AC-6")
+    mode = oct(os.stat("/etc/shadow").st_mode)[-3:]
+    status = "pass" if mode in ("000", "640", "600") else "fail"
+    return check("SYS-03", "System", "Sensitive file permissions restricted", "high", status,
+                  expected="/etc/shadow mode 640 or stricter", actual=f"mode={mode}",
+                  remediation="chmod 640 /etc/shadow && chown root:shadow /etc/shadow",
+                  reference="CIS 6.1 / NIST AC-6")
+
+
+def check_screen_lock():
+    out, _ = run_cmd("gsettings get org.gnome.desktop.session idle-delay 2>/dev/null")
+    status = "pass" if out and "0" not in out else "warn"
+    return check("SYS-04", "System", "Automatic screen lock / session timeout configured", "low", status,
+                  expected="Idle timeout configured (desktop) or shell TMOUT set", actual=(out or "not applicable / headless server"),
+                  remediation="For servers, set TMOUT in /etc/profile.d; for desktops, configure idle-delay",
+                  reference="CIS 1.9 / NIST AC-11")
+
+
+ALL_CHECKS = [
+    check_password_complexity, check_password_expiration, check_account_lockout,
+    check_root_login, check_empty_passwords, check_uid0_accounts,
+    check_firewall, check_open_ports, check_ssh_protocol, check_ssh_password_auth, check_insecure_services,
+    check_audit_logging, check_auth_logs, check_log_rotation, check_log_permissions,
+    check_updates, check_unnecessary_services, check_sensitive_permissions, check_screen_lock,
+]
+
+
+def collect_results():
+    results = []
+    for fn in ALL_CHECKS:
+        try:
+            results.append(fn())
+        except Exception as e:
+            results.append(check(fn.__name__, "System", fn.__name__, "low", "error", actual=str(e)))
+    return results
+
+
+def os_details():
+    out, _ = run_cmd("cat /etc/os-release 2>/dev/null | grep PRETTY_NAME")
+    m = re.search(r'PRETTY_NAME="(.+)"', out)
+    return m.group(1) if m else sys.platform
+
+
+def main():
+    print(f"Security Policy Compliance Checker — Linux Agent v{AGENT_VERSION}")
+    print(f"Device: {DEVICE_ID}  |  Backend: {BACKEND_URL}")
+    if not is_root():
+        print("[i] Not running as root — some checks will report WARNING instead of a definitive result.")
+        print("[i] For a complete scan, run: sudo python3 agent_linux.py")
+
+    while True:
+        resp = _request("POST", "/api/agent/heartbeat", {
+            "hostname": socket.gethostname(),
+            "os_details": os_details(),
+            "agent_version": AGENT_VERSION,
+        })
+        if resp is None:
+            print("[i] Retrying in 5s...")
+            time.sleep(5)
+            continue
+
+        if resp.get("scan_requested"):
+            print("[*] Scan requested by backend — collecting configuration...")
+            results = collect_results()
+            submit = _request("POST", "/api/agent/scan", {
+                "hostname": socket.gethostname(),
+                "os_details": os_details(),
+                "agent_version": AGENT_VERSION,
+                "results": results,
+            })
+            if submit:
+                print(f"[+] Scan complete. Score: {submit.get('overall_score')}%  Risk: {submit.get('risk_level')}")
+            else:
+                print("[!] Scan submission failed.")
+
+        time.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nAgent stopped.")

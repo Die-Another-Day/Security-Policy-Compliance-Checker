@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Security Policy Compliance Checker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="mark">SP</div>
+    Security Policy Compliance Checker
+    <span class="tagline">v1.0.0</span>
+  </div>
+  <div class="topnav">
+    <a href="index.html" class="active">Welcome</a>
+    <a href="dashboard.html">Dashboard</a>
+    <a href="add-device.html">Add Device</a>
+  </div>
+</div>
+
+<div class="hero">
+  <div class="shell" style="padding:0;">
+    <span class="eyebrow">CIS / NIST-mapped &middot; agent-based &middot; drift-aware</span>
+    <h1>Know your real security posture — not just a checklist score.</h1>
+    <p class="lead">
+      Connect a lightweight agent to any Linux or Windows host, run a compliance
+      scan against 19 authentication, network, logging and system controls,
+      and get a severity-weighted risk score. Every scan is compared against
+      the last one, so you see exactly what changed — for better or worse.
+    </p>
+    <div style="display:flex; gap:12px;">
+      <a href="add-device.html" class="btn btn-primary">Add Device →</a>
+      <a href="dashboard.html" class="btn btn-secondary">View Dashboard</a>
+    </div>
+  </div>
+</div>
+
+<div class="shell">
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title">How it works</div>
+      <ol class="steps" style="margin-top:18px;">
+        <li>
+          <h4>Register a device</h4>
+          <p>Give it a name and pick Linux or Windows. You get a unique Agent ID and a one-time connection token.</p>
+        </li>
+        <li>
+          <h4>Download &amp; run the agent</h4>
+          <p>A single self-contained script, pre-filled with that device's credentials. No install step, no dependencies beyond Python.</p>
+        </li>
+        <li>
+          <h4>Start a scan from the dashboard</h4>
+          <p>The connected agent picks up the request within seconds and inspects the host's live configuration.</p>
+        </li>
+        <li>
+          <h4>Review the weighted score &amp; drift</h4>
+          <p>See what passed, what failed, why it matters, and how the last scan compared — then export PDF, HTML or JSON.</p>
+        </li>
+      </ol>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="card-title">What gets checked</div>
+        <div class="card-subtitle">19 controls across four categories, each mapped to a CIS Benchmark / NIST 800-53 reference.</div>
+        <div style="margin-top:16px; display:flex; flex-direction:column; gap:10px;">
+          <div><strong>Authentication</strong><div class="muted">Password policy, lockout, root/admin login, empty passwords, privileged accounts</div></div>
+          <div><strong>Network</strong><div class="muted">Firewall state, open ports, SSH/RDP hardening, legacy protocols</div></div>
+          <div><strong>Logging</strong><div class="muted">Audit daemon, authentication logs, retention, log file permissions</div></div>
+          <div><strong>System</strong><div class="muted">Patch status, running services, sensitive file permissions, session timeout</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Why this is different</div>
+        <p class="muted" style="line-height:1.6;">
+          Most checklist tools give you a pass/fail count. This one weights every
+          control by severity so a missing firewall counts far more than a long
+          screen-lock timeout, and keeps a running history per device so you can
+          catch <em>configuration drift</em> — a control that was compliant last
+          week and silently isn't anymore.
+        </p>
+      </div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

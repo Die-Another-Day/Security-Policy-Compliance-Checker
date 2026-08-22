@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""
+Security Policy Compliance Checker — Windows Agent
+Agent Version: 1.0.0
+
+This script was generated for a specific device registration and already
+contains that device's credentials below. It only ever talks to the
+backend URL configured at generation time, and only reads local system
+configuration via PowerShell/WMI — it does not modify anything on this
+host.
+
+Run it with:  python agent_windows.py
+Stop it with: Ctrl+C
+
+Several checks need an elevated (Administrator) PowerShell to read
+accurately. Without elevation those individual checks report a WARNING
+instead of failing the whole run.
+"""
+import ctypes
+import json
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+
+# ---------------------------------------------------------------------------
+# Device configuration (injected at download time)
+# ---------------------------------------------------------------------------
+DEVICE_ID = "__DEVICE_ID__"
+TOKEN = "__TOKEN__"
+BACKEND_URL = "__BACKEND_URL__".rstrip("/")
+AGENT_VERSION = "1.0.0"
+HEARTBEAT_INTERVAL_SECONDS = 5
+
+
+def _request(method, path, body=None):
+    url = f"{BACKEND_URL}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", f"Bearer {TOKEN}")
+    req.add_header("X-Device-Id", DEVICE_ID)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        print(f"[!] HTTP {e.code} on {path}: {e.read().decode(errors='ignore')}")
+        return None
+    except urllib.error.URLError as e:
+        print(f"[!] Could not reach backend at {BACKEND_URL}: {e.reason}")
+        return None
+
+
+def run_ps(cmd):
+    """Run a PowerShell command, return stdout text. Never raises."""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+            capture_output=True, text=True, timeout=20,
+        )
+        return result.stdout.strip()
+    except Exception:
+        return ""
+
+
+def is_admin():
+    try:
+        return ctypes.windll.shell32.IsUserAnAdmin() != 0
+    except Exception:
+        return False
+
+
+def check(check_id, category, title, severity, status, expected="", actual="", remediation="", reference=""):
+    return {
+        "check_id": check_id, "category": category, "title": title, "severity": severity,
+        "status": status, "expected": expected, "actual": actual,
+        "remediation": remediation, "reference": reference,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Authentication checks
+# ---------------------------------------------------------------------------
+def check_password_complexity():
+    out = run_ps("(net accounts) -join '`n'")
+    status = "pass" if "12" in out or "14" in out else "warn"
+    return check("AUTH-01", "Authentication", "Password complexity policy", "high", status,
+                  expected="Minimum password length >= 12 (Local Security Policy)", actual=(out[:200] or "net accounts unavailable"),
+                  remediation="Set minimum password length to 12+ via secpol.msc or Group Policy",
+                  reference="CIS 5.4.1 / NIST IA-5")
+
+
+def check_password_expiration():
+    out = run_ps("(net accounts | Select-String 'Maximum password age')")
+    status = "pass" if out else "warn"
+    return check("AUTH-02", "Authentication", "Password expiration policy", "medium", status,
+                  expected="Maximum password age <= 90 days", actual=(out or "unavailable"),
+                  remediation="Set maximum password age via Local Security Policy / Group Policy",
+                  reference="CIS 5.4.1 / NIST IA-5")
+
+
+def check_account_lockout():
+    out = run_ps("(net accounts | Select-String 'Lockout threshold')")
+    status = "pass" if out and "Never" not in out else "fail"
+    return check("AUTH-03", "Authentication", "Account lockout threshold", "high", status,
+                  expected="Lockout threshold set (e.g. 5 attempts)", actual=(out or "not set"),
+                  remediation="Set Account lockout threshold via Local Security Policy",
+                  reference="CIS 5.4.2 / NIST AC-7")
+
+
+def check_admin_account():
+    out = run_ps("Get-LocalUser -Name 'Administrator' | Select-Object -ExpandProperty Enabled")
+    disabled = out.strip().lower() == "false"
+    status = "pass" if disabled else "fail"
+    return check("AUTH-04", "Authentication", "Built-in Administrator account disabled", "critical", status,
+                  expected="Built-in Administrator account disabled", actual=(f"Enabled={out}" or "unknown"),
+                  remediation="Disable-LocalUser -Name 'Administrator' and use named admin accounts with UAC",
+                  reference="CIS 5.2.10 / NIST AC-6")
+
+
+def check_empty_passwords():
+    if not is_admin():
+        return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", "warn",
+                      actual="Requires an elevated PowerShell to enumerate accurately",
+                      remediation="Re-run the agent as Administrator.", reference="CIS 5.2.9 / NIST IA-5")
+    out = run_ps("Get-LocalUser | Where-Object {$_.PasswordRequired -eq $false} | Select-Object -ExpandProperty Name")
+    status = "pass" if not out.strip() else "fail"
+    return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", status,
+                  expected="No local accounts with PasswordRequired=false", actual=(out or "none found"),
+                  remediation="Set-LocalUser -PasswordRequired $true for any flagged account",
+                  reference="CIS 5.2.9 / NIST IA-5")
+
+
+def check_admin_accounts():
+    out = run_ps("Get-LocalGroupMember -Group 'Administrators' | Select-Object -ExpandProperty Name")
+    members = [m for m in out.splitlines() if m.strip()]
+    status = "pass" if len(members) <= 2 else "warn"
+    return check("AUTH-06", "Authentication", "Minimal local Administrators group membership", "critical", status,
+                  expected="Only necessary accounts in the local Administrators group", actual=(", ".join(members) or "unknown"),
+                  remediation="Remove unnecessary accounts from the Administrators group",
+                  reference="CIS 6.2.9 / NIST AC-6")
+
+
+# ---------------------------------------------------------------------------
+# Network checks
+# ---------------------------------------------------------------------------
+def check_firewall():
+    out = run_ps("(Get-NetFirewallProfile | Select-Object Name,Enabled | Format-Table -HideTableHeaders | Out-String)")
+    active = "True" in out
+    status = "pass" if active else "fail"
+    return check("NET-01", "Network", "Host firewall enabled", "critical", status,
+                  expected="All firewall profiles enabled", actual=(out.strip()[:150] or "unknown"),
+                  remediation="Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True",
+                  reference="CIS 3.5 / NIST SC-7")
+
+
+def check_open_ports():
+    out = run_ps("(Get-NetTCPConnection -State Listen | Measure-Object).Count")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        count = 0
+    status = "pass" if count <= 8 else ("warn" if count <= 15 else "fail")
+    return check("NET-02", "Network", "Minimal open listening ports", "high", status,
+                  expected="<= 8 listening TCP ports for a hardened host", actual=f"{count} listening ports",
+                  remediation="Disable or firewall off services not required for this host's role",
+                  reference="CIS 9.1 / NIST CM-7")
+
+
+def check_smb1():
+    out = run_ps("(Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction SilentlyContinue).State")
+    status = "pass" if "Disabled" in out or not out else "fail"
+    return check("NET-03", "Network", "Legacy SMBv1 protocol disabled", "high", status,
+                  expected="SMB1Protocol feature disabled", actual=(out or "not present (already disabled)"),
+                  remediation="Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol",
+                  reference="CIS 5.2 / NIST SC-8")
+
+
+def check_rdp_nla():
+    out = run_ps("(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp').UserAuthentication")
+    status = "pass" if out.strip() == "1" else "warn"
+    return check("NET-04", "Network", "RDP requires Network Level Authentication", "medium", status,
+                  expected="UserAuthentication=1 (NLA required)", actual=(out or "RDP not configured / unavailable"),
+                  remediation="Enable 'Require NLA' in System Properties > Remote, or via Group Policy",
+                  reference="CIS 5.2.4 / NIST IA-2")
+
+
+def check_insecure_services():
+    out = run_ps("Get-Service -Name Telnet -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status")
+    status = "fail" if out.strip() == "Running" else "pass"
+    return check("NET-05", "Network", "Insecure legacy services disabled", "high", status,
+                  expected="Telnet service not running", actual=(out or "not installed"),
+                  remediation="Stop-Service Telnet; Set-Service Telnet -StartupType Disabled",
+                  reference="CIS 2.1 / NIST CM-7")
+
+
+# ---------------------------------------------------------------------------
+# Logging checks
+# ---------------------------------------------------------------------------
+def check_audit_logging():
+    out = run_ps("(auditpol /get /category:* | Select-String 'Logon' | Out-String)")
+    status = "pass" if "Success and Failure" in out or "Success" in out else "warn"
+    return check("LOG-01", "Logging", "Audit logging service enabled", "high", status,
+                  expected="Advanced audit policy captures Logon events", actual=(out.strip()[:150] or "unavailable"),
+                  remediation="Enable Logon/Logoff auditing via 'auditpol /set /subcategory:Logon /success:enable /failure:enable'",
+                  reference="CIS 4.1.1 / NIST AU-2")
+
+
+def check_security_log():
+    out = run_ps("(Get-WinEvent -ListLog Security).RecordCount")
+    status = "pass" if out.strip().isdigit() and int(out.strip()) > 0 else "fail"
+    return check("LOG-02", "Logging", "Authentication events are logged", "high", status,
+                  expected="Security event log active and populated", actual=(f"{out.strip()} records" if out.strip() else "unavailable"),
+                  remediation="Ensure the Security event log service is running and not disabled",
+                  reference="CIS 4.1.3 / NIST AU-2")
+
+
+def check_log_retention():
+    out = run_ps("(Get-WinEvent -ListLog Security).MaximumSizeInBytes")
+    try:
+        size_mb = int(out.strip()) / (1024 * 1024)
+    except ValueError:
+        size_mb = 0
+    status = "pass" if size_mb >= 196 else "warn"
+    return check("LOG-03", "Logging", "Log rotation and retention configured", "medium", status,
+                  expected="Security log max size >= 196MB", actual=f"{size_mb:.0f}MB",
+                  remediation="Increase Security log max size via Event Viewer > Properties",
+                  reference="CIS 4.2 / NIST AU-11")
+
+
+def check_log_access():
+    out = run_ps("(Get-Acl 'C:\\Windows\\System32\\winevt\\Logs\\Security.evtx').AccessToString")
+    restricted = "Everyone" not in out
+    status = "pass" if restricted else "fail"
+    return check("LOG-04", "Logging", "Log file permissions restricted", "medium", status,
+                  expected="Security.evtx not accessible to 'Everyone'", actual=(out[:150] or "unavailable"),
+                  remediation="Restrict ACLs on the event log directory to SYSTEM/Administrators",
+                  reference="CIS 4.2.4 / NIST AU-9")
+
+
+# ---------------------------------------------------------------------------
+# System checks
+# ---------------------------------------------------------------------------
+def check_updates():
+    out = run_ps(
+        "(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()."
+        "Search(\"IsInstalled=0 and Type='Software'\").Updates.Count"
+    )
+    try:
+        pending = int(out.strip())
+    except ValueError:
+        pending = -1
+    if pending < 0:
+        return check("SYS-01", "System", "System is fully patched", "critical", "warn",
+                      actual="Update search unavailable (may require elevation / WSUS policy)",
+                      remediation="Check Windows Update manually via Settings > Windows Update",
+                      reference="CIS 1.1 / NIST SI-2")
+    status = "pass" if pending == 0 else ("warn" if pending <= 5 else "fail")
+    return check("SYS-01", "System", "System is fully patched", "critical", status,
+                  expected="0 pending security updates", actual=f"{pending} pending updates",
+                  remediation="Install all pending updates via Windows Update",
+                  reference="CIS 1.1 / NIST SI-2")
+
+
+def check_unnecessary_services():
+    out = run_ps("(Get-Service | Where-Object {$_.Status -eq 'Running'}).Count")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        count = 0
+    status = "pass" if count <= 80 else ("warn" if count <= 120 else "fail")
+    return check("SYS-02", "System", "No unnecessary services running", "medium", status,
+                  expected="Reasonable running-service count for the host's role", actual=f"{count} running services",
+                  remediation="Review running services and disable anything not required",
+                  reference="CIS 2.2 / NIST CM-7")
+
+
+def check_sam_permissions():
+    out = run_ps("(Get-Acl 'C:\\Windows\\System32\\config\\SAM' -ErrorAction SilentlyContinue).AccessToString")
+    if not out:
+        return check("SYS-03", "System", "Sensitive file permissions restricted", "high", "warn",
+                      actual="SAM hive not directly accessible while OS is running (expected)",
+                      remediation="", reference="CIS 6.1 / NIST AC-6")
+    restricted = "Everyone" not in out
+    status = "pass" if restricted else "fail"
+    return check("SYS-03", "System", "Sensitive file permissions restricted", "high", status,
+                  expected="SAM hive not accessible to 'Everyone'", actual=out[:150],
+                  remediation="Restrict ACLs on %SystemRoot%\\System32\\config",
+                  reference="CIS 6.1 / NIST AC-6")
+
+
+def check_screen_lock():
+    out = run_ps("(Get-ItemProperty 'HKCU:\\Control Panel\\Desktop' -Name ScreenSaveTimeOut -ErrorAction SilentlyContinue).ScreenSaveTimeOut")
+    try:
+        seconds = int(out.strip())
+    except ValueError:
+        seconds = 0
+    status = "pass" if 0 < seconds <= 900 else "warn"
+    return check("SYS-04", "System", "Automatic screen lock / session timeout configured", "low", status,
+                  expected="Screen saver timeout <= 900s with lock enabled", actual=(f"{seconds}s" if seconds else "not set"),
+                  remediation="Configure screen lock timeout via Settings > Personalization > Lock screen",
+                  reference="CIS 1.9 / NIST AC-11")
+
+
+ALL_CHECKS = [
+    check_password_complexity, check_password_expiration, check_account_lockout,
+    check_admin_account, check_empty_passwords, check_admin_accounts,
+    check_firewall, check_open_ports, check_smb1, check_rdp_nla, check_insecure_services,
+    check_audit_logging, check_security_log, check_log_retention, check_log_access,
+    check_updates, check_unnecessary_services, check_sam_permissions, check_screen_lock,
+]
+
+
+def collect_results():
+    results = []
+    for fn in ALL_CHECKS:
+        try:
+            results.append(fn())
+        except Exception as e:
+            results.append(check(fn.__name__, "System", fn.__name__, "low", "error", actual=str(e)))
+    return results
+
+
+def os_details():
+    out = run_ps("(Get-CimInstance Win32_OperatingSystem).Caption")
+    return out.strip() or sys.platform
+
+
+def main():
+    print(f"Security Policy Compliance Checker — Windows Agent v{AGENT_VERSION}")
+    print(f"Device: {DEVICE_ID}  |  Backend: {BACKEND_URL}")
+    if not is_admin():
+        print("[i] Not running elevated — some checks will report WARNING instead of a definitive result.")
+        print("[i] For a complete scan, right-click PowerShell/cmd and 'Run as Administrator'.")
+
+    while True:
+        resp = _request("POST", "/api/agent/heartbeat", {
+            "hostname": socket.gethostname(),
+            "os_details": os_details(),
+            "agent_version": AGENT_VERSION,
+        })
+        if resp is None:
+            print("[i] Retrying in 5s...")
+            time.sleep(5)
+            continue
+
+        if resp.get("scan_requested"):
+            print("[*] Scan requested by backend — collecting configuration...")
+            results = collect_results()
+            submit = _request("POST", "/api/agent/scan", {
+                "hostname": socket.gethostname(),
+                "os_details": os_details(),
+                "agent_version": AGENT_VERSION,
+                "results": results,
+            })
+            if submit:
+                print(f"[+] Scan complete. Score: {submit.get('overall_score')}%  Risk: {submit.get('risk_level')}")
+            else:
+                print("[!] Scan submission failed.")
+
+        time.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nAgent stopped.")

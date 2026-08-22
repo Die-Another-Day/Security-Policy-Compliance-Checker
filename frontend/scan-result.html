@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Scan Report — Security Policy Compliance Checker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><div class="mark">SP</div>Security Policy Compliance Checker<span class="tagline">v1.0.0</span></div>
+  <div class="topnav">
+    <a href="index.html">Welcome</a>
+    <a href="dashboard.html">Dashboard</a>
+    <a href="add-device.html">Add Device</a>
+  </div>
+</div>
+
+<div class="shell" style="padding-top:40px;">
+  <a href="#" id="back-link" class="muted" style="font-size:13px;">← Back to device</a>
+
+  <!-- Score summary -->
+  <div class="card" style="margin-top:16px;">
+    <div class="card-header">
+      <div>
+        <h2 style="margin:0;" id="scan-title">Loading scan…</h2>
+        <div class="muted" id="scan-subtitle"></div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <a class="btn btn-secondary" id="export-json">JSON</a>
+        <a class="btn btn-secondary" id="export-html">HTML</a>
+        <a class="btn btn-primary" id="export-pdf">⬇ PDF</a>
+      </div>
+    </div>
+
+    <div class="score-panel" style="margin-top:10px;">
+      <div class="score-ring-wrap">
+        <svg width="148" height="148" viewBox="0 0 148 148">
+          <circle cx="74" cy="74" r="62" fill="none" stroke="#e2e6ec" stroke-width="14"/>
+          <circle id="ring-fg" cx="74" cy="74" r="62" fill="none" stroke="#0e7c86" stroke-width="14"
+                  stroke-linecap="round" stroke-dasharray="389.6" stroke-dashoffset="389.6"
+                  style="transition: stroke-dashoffset 0.8s ease;"/>
+        </svg>
+        <div class="score-ring-label">
+          <div class="num" id="score-num">—</div>
+          <div class="unit">COMPLIANCE</div>
+        </div>
+      </div>
+
+      <div class="score-stats">
+        <div class="stat"><div class="label">Risk level</div><div class="value" id="risk-value">—</div></div>
+        <div class="stat"><div class="label">Passed</div><div class="value" id="passed-value" style="color:var(--pass);">—</div></div>
+        <div class="stat"><div class="label">Failed</div><div class="value" id="failed-value" style="color:var(--fail);">—</div></div>
+        <div class="stat"><div class="label">Warnings</div><div class="value" id="warn-value" style="color:var(--warn);">—</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drift ledger -->
+  <div class="card" id="drift-card" style="display:none;">
+    <div class="card-title">Configuration drift vs. previous scan</div>
+    <div class="card-subtitle" id="drift-subtitle"></div>
+    <div class="ledger" id="drift-ledger" style="margin-top:14px;"></div>
+  </div>
+
+  <!-- Checklist -->
+  <div class="card">
+    <div class="card-title">Checklist results</div>
+    <table class="check-table" style="margin-top:10px;">
+      <thead>
+        <tr><th>Check</th><th>Severity</th><th>Status</th><th>Details</th></tr>
+      </thead>
+      <tbody id="check-tbody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/api.js"></script>
+<script>
+const scanId = qs("id");
+if (!scanId) window.location.href = "dashboard.html";
+
+const RING_CIRCUMFERENCE = 2 * Math.PI * 62;
+
+function statusBadge(status) {
+  const map = { pass: ["PASS", "badge-pass"], fail: ["FAIL", "badge-fail"], warn: ["WARN", "badge-warn"], error: ["ERROR", "badge-error"] };
+  const [label, cls] = map[status] || [status.toUpperCase(), "badge-error"];
+  return `<span class="badge-status ${cls}">${label}</span>`;
+}
+
+function severityBadge(sev) {
+  return `<span class="badge-severity sev-${sev}">${sev}</span>`;
+}
+
+async function load() {
+  const scan = await Api.getScan(scanId);
+  document.getElementById("back-link").href = `device.html?id=${scan.device_id}`;
+  document.getElementById("scan-title").textContent = `Scan report — ${formatDate(scan.started_at)}`;
+  document.getElementById("scan-subtitle").textContent = `Device ${scan.device_id} · ${scan.total_checks} checks evaluated`;
+
+  document.getElementById("export-json").href = Api.reportUrl(scanId, "json");
+  document.getElementById("export-json").target = "_blank";
+  document.getElementById("export-html").href = Api.reportUrl(scanId, "html");
+  document.getElementById("export-html").target = "_blank";
+  document.getElementById("export-pdf").href = Api.reportUrl(scanId, "pdf");
+
+  const score = scan.overall_score || 0;
+  document.getElementById("score-num").textContent = score + "%";
+  const offset = RING_CIRCUMFERENCE - (score / 100) * RING_CIRCUMFERENCE;
+  const ring = document.getElementById("ring-fg");
+  const riskColors = { Low: "#1f8a4c", Medium: "#b9791b", High: "#d9631c", Critical: "#b91c1c" };
+  ring.style.stroke = riskColors[scan.risk_level] || "#0e7c86";
+  setTimeout(() => { ring.style.strokeDashoffset = offset; }, 100);
+
+  document.getElementById("risk-value").innerHTML = `<span class="risk-chip risk-${scan.risk_level}">${scan.risk_level}</span>`;
+  document.getElementById("passed-value").textContent = scan.passed_checks;
+  document.getElementById("failed-value").textContent = scan.failed_checks;
+  document.getElementById("warn-value").textContent = scan.warning_checks;
+
+  // Group results by category, preserving first-seen order
+  const groups = {};
+  const order = [];
+  for (const r of scan.results) {
+    if (!groups[r.category]) { groups[r.category] = []; order.push(r.category); }
+    groups[r.category].push(r);
+  }
+
+  let rowsHtml = "";
+  for (const category of order) {
+    rowsHtml += `<tr class="category-row"><td colspan="4">${category}</td></tr>`;
+    for (const r of groups[category]) {
+      rowsHtml += `
+        <tr>
+          <td><div style="font-weight:600;">${r.title}</div><div class="check-id">${r.check_id} · ${r.reference || ""}</div></td>
+          <td>${severityBadge(r.severity)}</td>
+          <td>${statusBadge(r.status)}</td>
+          <td>
+            ${r.actual ? `<div>${r.actual}</div>` : ""}
+            ${(r.status === "fail" || r.status === "warn") && r.remediation ? `<div class="check-remediation">→ ${r.remediation}</div>` : ""}
+          </td>
+        </tr>`;
+    }
+  }
+  document.getElementById("check-tbody").innerHTML = rowsHtml;
+
+  // Drift
+  try {
+    const drift = await Api.getDrift(scanId);
+    if (drift.previous_scan_id) {
+      document.getElementById("drift-card").style.display = "block";
+      const deltaSign = drift.score_delta > 0 ? "+" : "";
+      document.getElementById("drift-subtitle").textContent =
+        `Compared to scan ${drift.previous_scan_id.slice(0,8)} · score change ${deltaSign}${drift.score_delta}%`;
+
+      if (drift.changes.length === 0) {
+        document.getElementById("drift-ledger").innerHTML = `<div class="line meta"># No control changes since the previous scan.</div>`;
+      } else {
+        document.getElementById("drift-ledger").innerHTML = drift.changes.map(c => {
+          const cls = c.change === "improved" ? "plus" : "minus";
+          const sign = c.change === "improved" ? "+" : "-";
+          return `<div class="line ${cls}">${sign} ${c.check_id}  ${c.previous_status.toUpperCase()} → ${c.current_status.toUpperCase()}   (${c.title})</div>`;
+        }).join("");
+      }
+    }
+  } catch (e) { /* no previous scan — ignore */ }
+}
+
+load();
+</script>
+</body>
+</html>

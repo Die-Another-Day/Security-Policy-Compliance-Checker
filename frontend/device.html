@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Device — Security Policy Compliance Checker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><div class="mark">SP</div>Security Policy Compliance Checker<span class="tagline">v1.0.0</span></div>
+  <div class="topnav">
+    <a href="index.html">Welcome</a>
+    <a href="dashboard.html" class="active">Dashboard</a>
+    <a href="add-device.html">Add Device</a>
+  </div>
+</div>
+
+<div class="shell" style="padding-top:40px;">
+  <a href="dashboard.html" class="muted" style="font-size:13px;">← Back to dashboard</a>
+
+  <div class="card" style="margin-top:16px;">
+    <div class="card-header">
+      <div>
+        <h2 style="margin:0;" id="device-name">Loading…</h2>
+        <div class="muted mono" id="device-id-label"></div>
+      </div>
+      <span class="pill pill-pending" id="status-pill"><span class="dot"></span>Loading…</span>
+    </div>
+
+    <div class="grid-2" style="margin-top:8px;">
+      <div>
+        <div class="section-label">Device info</div>
+        <div class="muted" id="device-meta">—</div>
+      </div>
+      <div style="text-align:right;">
+        <button class="btn btn-primary" id="start-scan-btn">▶ Start Compliance Scan</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Scan history</div>
+    <div id="scan-list" style="margin-top:14px;">
+      <div class="empty">Loading scans…</div>
+    </div>
+  </div>
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/api.js"></script>
+<script>
+const deviceId = qs("id");
+if (!deviceId) window.location.href = "dashboard.html";
+
+async function loadDevice() {
+  const device = await Api.getDevice(deviceId);
+  document.getElementById("device-name").textContent = device.name;
+  document.getElementById("device-id-label").textContent = device.id;
+  document.getElementById("device-meta").textContent =
+    `${device.os_details || device.os_type} · Agent v${device.agent_version || "—"} · last seen ${timeAgo(device.last_seen)}`;
+
+  const pill = document.getElementById("status-pill");
+  const pillClass = device.status === "connected" ? "pill-connected" : device.status === "pending" ? "pill-pending" : "pill-disconnected";
+  const pillLabel = device.status === "connected" ? "🟢 Connected" : device.status === "pending" ? "⏳ Never connected" : "⚪ Disconnected";
+  pill.className = "pill " + pillClass;
+  pill.innerHTML = `<span class="dot"></span>${pillLabel}`;
+
+  const scanBtn = document.getElementById("start-scan-btn");
+  scanBtn.disabled = device.status !== "connected";
+  scanBtn.textContent = device.pending_scan ? "⏳ Scan in progress…" : "▶ Start Compliance Scan";
+
+  return device;
+}
+
+async function loadScans() {
+  const scans = await Api.listScans(deviceId);
+  const list = document.getElementById("scan-list");
+  if (scans.length === 0) {
+    list.innerHTML = `<div class="empty"><div class="icon">🔍</div>No scans yet. Click "Start Compliance Scan" once the agent is connected.</div>`;
+    return;
+  }
+  list.innerHTML = scans.map(s => `
+    <div class="device-row">
+      <div>
+        <div class="device-name">${formatDate(s.started_at)}</div>
+        <div class="device-meta">${s.passed_checks}/${s.total_checks} passed &middot; ${s.failed_checks} failed &middot; ${s.warning_checks} warnings</div>
+      </div>
+      <div class="device-actions">
+        <span class="risk-chip risk-${s.risk_level}">${s.overall_score}% &middot; ${s.risk_level}</span>
+        <a class="btn btn-secondary" href="scan-result.html?id=${s.id}">View Report →</a>
+      </div>
+    </div>
+  `).join("");
+}
+
+document.getElementById("start-scan-btn").addEventListener("click", async () => {
+  try {
+    await Api.startScan(deviceId);
+    toast("Scan requested — the agent will begin shortly.");
+    await refresh();
+  } catch (e) {
+    toast("Could not start scan: " + e.message);
+  }
+});
+
+async function refresh() {
+  await loadDevice();
+  await loadScans();
+}
+
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

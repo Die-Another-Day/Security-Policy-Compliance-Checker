@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard — Security Policy Compliance Checker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><div class="mark">SP</div>Security Policy Compliance Checker<span class="tagline">v1.0.0</span></div>
+  <div class="topnav">
+    <a href="index.html">Welcome</a>
+    <a href="dashboard.html" class="active">Dashboard</a>
+    <a href="add-device.html">Add Device</a>
+  </div>
+</div>
+
+<div class="shell" style="padding-top:40px;">
+  <div class="card-header" style="margin-bottom:8px;">
+    <div>
+      <h2 style="margin:0;">Devices</h2>
+      <div class="muted">Every host you've connected, and its most recent compliance posture.</div>
+    </div>
+    <a href="add-device.html" class="btn btn-primary">+ Add Device</a>
+  </div>
+
+  <div class="card" style="margin-top:20px;">
+    <div id="device-list">
+      <div class="empty">Loading devices…</div>
+    </div>
+  </div>
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/api.js"></script>
+<script>
+async function loadDevices() {
+  const list = document.getElementById("device-list");
+  let devices;
+  try {
+    devices = await Api.listDevices();
+  } catch (e) {
+    list.innerHTML = `<div class="empty">Could not reach the backend at <code class="inline">${API_BASE}</code>.<br>Is it running?</div>`;
+    return;
+  }
+
+  if (devices.length === 0) {
+    list.innerHTML = `<div class="empty"><div class="icon">🖥️</div>No devices yet.<br><a href="add-device.html">Add your first device →</a></div>`;
+    return;
+  }
+
+  const rows = await Promise.all(devices.map(async d => {
+    let latestScoreHtml = `<span class="muted">No scans yet</span>`;
+    try {
+      const scans = await Api.listScans(d.id);
+      if (scans.length > 0) {
+        const s = scans[0];
+        latestScoreHtml = `<span class="risk-chip risk-${s.risk_level}">${s.overall_score}% · ${s.risk_level} risk</span>`;
+      }
+    } catch (e) {}
+
+    const pillClass = d.status === "connected" ? "pill-connected" : d.status === "pending" ? "pill-pending" : "pill-disconnected";
+    const pillLabel = d.status === "connected" ? "🟢 Connected" : d.status === "pending" ? "⏳ Pending" : "⚪ Disconnected";
+
+    return `
+    <div class="device-row">
+      <div>
+        <div class="device-name">${d.name} <span class="device-id">${d.id}</span></div>
+        <div class="device-meta">${d.os_details || d.os_type} &middot; last seen ${timeAgo(d.last_seen)} &middot; ${latestScoreHtml}</div>
+      </div>
+      <div class="device-actions">
+        <span class="pill ${pillClass}"><span class="dot"></span>${pillLabel}</span>
+        <a class="btn btn-secondary" href="device.html?id=${d.id}">View →</a>
+      </div>
+    </div>`;
+  }));
+
+  list.innerHTML = rows.join("");
+}
+
+loadDevices();
+setInterval(loadDevices, 5000);
+</script>
+</body>
+</html>

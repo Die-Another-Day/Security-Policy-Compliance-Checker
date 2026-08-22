@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Add Device — Security Policy Compliance Checker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><div class="mark">SP</div>Security Policy Compliance Checker<span class="tagline">v1.0.0</span></div>
+  <div class="topnav">
+    <a href="index.html">Welcome</a>
+    <a href="dashboard.html">Dashboard</a>
+    <a href="add-device.html" class="active">Add Device</a>
+  </div>
+</div>
+
+<div class="shell" style="max-width:640px; padding-top:48px;">
+
+  <!-- Step 1: registration form -->
+  <div class="card" id="form-card">
+    <div class="card-title">Connect your device</div>
+    <div class="card-subtitle">Register a host so it can run the compliance agent and report scan results here.</div>
+
+    <div style="margin-top:22px;">
+      <div class="field">
+        <label for="device-name">Device name</label>
+        <input type="text" id="device-name" placeholder="e.g. Production Web Server, Finance Laptop 04" />
+      </div>
+
+      <div class="field">
+        <label>Operating system</label>
+        <div class="os-toggle">
+          <div class="os-option selected" data-os="linux">🐧 Linux</div>
+          <div class="os-option" data-os="windows">🪟 Windows</div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="backend-url">Backend URL <span class="muted">(what the agent connects to)</span></label>
+        <input type="text" id="backend-url" value="http://localhost:8000" />
+      </div>
+
+      <button class="btn btn-primary btn-block" id="register-btn">Register Device</button>
+    </div>
+  </div>
+
+  <!-- Step 2: download + connect -->
+  <div class="card" id="connect-card" style="display:none;">
+    <div class="card-title">Install the security agent</div>
+    <div class="card-subtitle">This script is unique to this device — its credentials are already embedded.</div>
+
+    <div style="margin-top:18px; display:flex; align-items:center; justify-content:space-between; background:var(--surface-alt); border:1px solid var(--border); border-radius:8px; padding:14px 16px;">
+      <div>
+        <div class="muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Agent ID</div>
+        <div class="mono" id="device-id" style="font-size:16px; font-weight:700;"></div>
+      </div>
+      <span class="pill pill-pending" id="status-pill"><span class="dot"></span>Waiting for agent…</span>
+    </div>
+
+    <div style="margin-top:20px;">
+      <button class="btn btn-primary btn-block" id="download-btn">⬇ Download Security Agent</button>
+    </div>
+
+    <ol class="steps" style="margin-top:28px;">
+      <li>
+        <h4>Save the script</h4>
+        <p id="save-path-hint">Save <code class="inline" id="script-filename">agent_linux.py</code> anywhere on the target host.</p>
+      </li>
+      <li>
+        <h4>Run it with authorization</h4>
+        <p id="run-hint">Open a terminal on that host and run: <br><code class="inline" id="run-command">python3 agent_linux.py</code></p>
+      </li>
+      <li>
+        <h4>Watch this page update</h4>
+        <p>Once the agent starts, its status here flips to <strong>Connected</strong> automatically — no refresh needed.</p>
+      </li>
+    </ol>
+
+    <div style="margin-top:12px;">
+      <a href="dashboard.html" class="btn btn-secondary btn-block">Go to Dashboard →</a>
+    </div>
+  </div>
+
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/api.js"></script>
+<script>
+let selectedOs = "linux";
+let createdDevice = null;
+let createdToken = null;
+let pollTimer = null;
+
+document.querySelectorAll(".os-option").forEach(el => {
+  el.addEventListener("click", () => {
+    document.querySelectorAll(".os-option").forEach(o => o.classList.remove("selected"));
+    el.classList.add("selected");
+    selectedOs = el.dataset.os;
+  });
+});
+
+document.getElementById("register-btn").addEventListener("click", async () => {
+  const name = document.getElementById("device-name").value.trim();
+  if (!name) { toast("Give the device a name first."); return; }
+  const btn = document.getElementById("register-btn");
+  btn.disabled = true; btn.textContent = "Registering…";
+  try {
+    const resp = await Api.createDevice(name, selectedOs);
+    createdDevice = resp.device;
+    createdToken = resp.token;
+    TokenStore.save(createdDevice.id, createdToken);
+
+    document.getElementById("form-card").style.display = "none";
+    document.getElementById("connect-card").style.display = "block";
+    document.getElementById("device-id").textContent = createdDevice.id;
+
+    const filename = selectedOs === "linux" ? "agent_linux.py" : "agent_windows.py";
+    const runCmd = selectedOs === "linux" ? "python3 agent_linux.py" : "python agent_windows.py";
+    document.getElementById("script-filename").textContent = filename;
+    document.getElementById("run-command").textContent = runCmd;
+
+    startPolling();
+  } catch (e) {
+    toast("Could not register device: " + e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Register Device";
+  }
+});
+
+document.getElementById("download-btn").addEventListener("click", async () => {
+  const backendUrl = document.getElementById("backend-url").value.trim() || "http://localhost:8000";
+  try {
+    const resp = await Api.getAgentScript(createdDevice.id, createdToken, backendUrl);
+    const blob = new Blob([resp.content], { type: "text/x-python" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = resp.filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    toast("Agent script downloaded.");
+  } catch (e) {
+    toast("Could not generate agent script: " + e.message);
+  }
+});
+
+function startPolling() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    try {
+      const device = await Api.getDevice(createdDevice.id);
+      const pill = document.getElementById("status-pill");
+      if (device.status === "connected") {
+        pill.className = "pill pill-connected";
+        pill.innerHTML = `<span class="dot"></span>🟢 Connected — ${device.os_details || device.os_type}`;
+      } else {
+        pill.className = "pill pill-pending";
+        pill.innerHTML = `<span class="dot"></span>Waiting for agent…`;
+      }
+    } catch (e) { /* keep polling silently */ }
+  }, 3000);
+}
+</script>
+</body>
+</html>

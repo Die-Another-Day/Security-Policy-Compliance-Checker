@@ -1,0 +1,17 @@
+version: "3.8"
+
+services:
+  compliance-checker:
+    build: .
+    ports:
+      - "8888:8888"
+    volumes:
+      - compliance-data:/app/data
+    environment:
+      # Uncomment to use Postgres/MySQL instead of the bundled SQLite file:
+      # - DATABASE_URL=postgresql://user:pass@db:5432/compliance
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+
+volumes:
+  compliance-data:
