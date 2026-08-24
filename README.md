@@ -6,6 +6,13 @@ against a 19-control security checklist mapped to CIS Benchmarks / NIST
 **configuration drift** between scans, and exports the result as PDF, HTML,
 or JSON.
 
+
+## Live Demo
+
+**Live application:** [https://compliancity.vercel.app/](https://compliancity.vercel.app/)
+
+> The deployed web application is available at the link above. The project can also be run locally using the instructions below.
+
 ```
 Browser (light UI)  ──HTTP──▶  FastAPI backend  ◀──HTTP(polling)──  Agent
   register device        (SQLite, scoring,          (Linux / Windows,
@@ -134,7 +141,7 @@ python run.py
 
 Then open **http://localhost:8000** in a browser.
 
-### Walking through the product
+### Walking through the product (Live or Local)
 
 1. **Welcome page** (`/`) — click **Add Device**.
 2. **Add Device** — name the host, pick Linux or Windows, confirm the
@@ -173,6 +180,15 @@ agent can reach it. Make sure port 8000 is reachable from that machine
 (see firewall note in §6).
 
 ---
+
+## Live Deployment
+
+The current web application is deployed at:
+
+**https://compliancity.vercel.app/**
+
+Use the live URL to access the frontend. For agent-based scanning, the generated
+agent must point to the deployed backend URL rather than `localhost`.
 
 ## 5. Deployment
 
