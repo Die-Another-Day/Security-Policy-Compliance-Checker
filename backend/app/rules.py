@@ -15,6 +15,55 @@ SEVERITY_WEIGHTS = {
 }
 
 CHECKS = [
+        # ---------------- Asset & Software Inventory (CIS Controls v8) ----------------
+    {"check_id": "SFT-01", "category": "Asset & Software Inventory", "title": "Installed software inventory available",
+     "severity": "low", "reference": "CIS Controls v8 - 2.1",
+     "remediation": "Ensure a package manager reports installed software so it can be inventoried and reviewed."},
+
+    # ---------------- Data Protection ----------------
+    {"check_id": "DATA-01", "category": "Data Protection", "title": "Disk encryption enabled",
+     "severity": "high", "reference": "CIS Controls v8 - 3.6",
+     "remediation": "Enable full-disk encryption (LUKS on Linux, BitLocker on Windows) on volumes with sensitive data."},
+
+    # ---------------- Authentication (new IG1 additions) ----------------
+    {"check_id": "AUTH-07", "category": "Authentication", "title": "Default/system accounts have no login shell",
+     "severity": "medium", "reference": "CIS Controls v8 - 4.7",
+     "remediation": "Set system accounts' shell to nologin/false; disable the built-in Guest account on Windows."},
+    {"check_id": "AUTH-08", "category": "Authentication", "title": "Local account inventory",
+     "severity": "low", "reference": "CIS Controls v8 - 5.1",
+     "remediation": "Review the full local account list regularly and remove accounts no longer needed."},
+    {"check_id": "AUTH-09", "category": "Authentication", "title": "No dormant accounts (90+ days inactive)",
+     "severity": "medium", "reference": "CIS Controls v8 - 5.3",
+     "remediation": "Disable or remove accounts unused for 90+ days."},
+    {"check_id": "AUTH-10", "category": "Authentication", "title": "No shared password hashes between accounts",
+     "severity": "high", "reference": "CIS Controls v8 - 5.2",
+     "remediation": "Reset the password for any account found sharing a hash with another account."},
+
+    # ---------------- Network (new IG1 addition) ----------------
+    {"check_id": "NET-06", "category": "Network", "title": "DNS filtering service configured",
+     "severity": "medium", "reference": "CIS Controls v8 - 9.2",
+     "remediation": "Point DNS at a filtering resolver, e.g. Quad9 (9.9.9.9) or Cloudflare for Families (1.1.1.2)."},
+
+    # ---------------- Malware Defense ----------------
+    {"check_id": "MAL-01", "category": "Malware Defense", "title": "Anti-malware software deployed",
+     "severity": "high", "reference": "CIS Controls v8 - 10.1",
+     "remediation": "Install and enable ClamAV (Linux) or confirm Windows Defender / managed AV is active."},
+    {"check_id": "MAL-02", "category": "Malware Defense", "title": "Anti-malware signatures auto-update",
+     "severity": "medium", "reference": "CIS Controls v8 - 10.2",
+     "remediation": "Enable automatic signature updates (freshclam / Windows Defender update)."},
+    {"check_id": "MAL-03", "category": "Malware Defense", "title": "Autorun/Autoplay disabled for removable media",
+     "severity": "low", "reference": "CIS Controls v8 - 10.3",
+     "remediation": "Set NoDriveTypeAutoRun to 255 via Group Policy (Windows); default-safe on Linux."},
+
+    # ---------------- Data Recovery ----------------
+    {"check_id": "BKP-01", "category": "Data Recovery", "title": "Automated backup job configured",
+     "severity": "high", "reference": "CIS Controls v8 - 11.2",
+     "remediation": "Configure a scheduled backup (cron/systemd timer/Windows Server Backup) for critical data."},
+
+    # ---------------- System (new IG1 addition) ----------------
+    {"check_id": "SYS-05", "category": "System", "title": "Automatic OS patch management enabled",
+     "severity": "high", "reference": "CIS Controls v8 - 7.3",
+     "remediation": "Enable unattended-upgrades (Linux) or set Windows Update service to Automatic."},
     # ---------------- Authentication ----------------
     {"check_id": "AUTH-01", "category": "Authentication", "title": "Password complexity policy",
      "severity": "high", "reference": "CIS 5.4.1 / NIST IA-5",

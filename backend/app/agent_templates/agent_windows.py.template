@@ -80,6 +80,152 @@ def check(check_id, category, title, severity, status, expected="", actual="", r
     }
 
 
+
+
+
+
+# ---------------------------------------------------------------------------
+# CIS Controls v8 IG1 additions
+# ---------------------------------------------------------------------------
+def check_software_inventory():
+    out = run_ps("(Get-Package -ErrorAction SilentlyContinue | Measure-Object).Count")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        count = 0
+    status = "pass" if count > 0 else "warn"
+    return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", status,
+                  expected="Get-Package reports installed software", actual=f"{count} packages installed",
+                  remediation="Ensure Windows Package Management can enumerate installed software",
+                  reference="CIS Controls v8 - 2.1")
+
+
+def check_disk_encryption():
+    out = run_ps("(Get-BitLockerVolume -MountPoint 'C:' -ErrorAction SilentlyContinue).ProtectionStatus")
+    status = "pass" if out.strip() == "1" else "fail"
+    return check("DATA-01", "Data Protection", "Disk encryption enabled (BitLocker)", "high", status,
+                  expected="BitLocker ProtectionStatus = On for C:", actual=(out.strip() or "BitLocker unavailable/off"),
+                  remediation="Enable BitLocker via Control Panel > BitLocker Drive Encryption",
+                  reference="CIS Controls v8 - 3.6")
+
+
+def check_default_accounts():
+    out = run_ps("(Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue).Enabled")
+    disabled = out.strip().lower() == "false"
+    status = "pass" if disabled else "fail"
+    return check("AUTH-07", "Authentication", "Default Guest account disabled", "medium", status,
+                  expected="Built-in Guest account disabled", actual=(f"Enabled={out.strip()}" if out.strip() else "unknown"),
+                  remediation="Disable-LocalUser -Name 'Guest'",
+                  reference="CIS Controls v8 - 4.7")
+
+
+def check_account_inventory():
+    out = run_ps("(Get-LocalUser | Select-Object -ExpandProperty Name) -join ', '")
+    status = "pass" if out.strip() else "warn"
+    return check("AUTH-08", "Authentication", "Local account inventory", "low", status,
+                  expected="Local accounts enumerable for review", actual=(out.strip() or "none"),
+                  remediation="Review this list regularly and remove accounts no longer needed",
+                  reference="CIS Controls v8 - 5.1")
+
+
+def check_dormant_accounts():
+    out = run_ps(
+        "$cutoff=(Get-Date).AddDays(-90); "
+        "Get-LocalUser | Where-Object {$_.Enabled -eq $true -and $_.LastLogon -ne $null -and $_.LastLogon -lt $cutoff} | "
+        "Select-Object -ExpandProperty Name"
+    )
+    accounts = [a for a in out.splitlines() if a.strip()]
+    status = "pass" if not accounts else "warn"
+    return check("AUTH-09", "Authentication", "No dormant accounts (90+ days inactive)", "medium", status,
+                  expected="No enabled accounts inactive for 90+ days", actual=(", ".join(accounts) or "none flagged"),
+                  remediation="Disable-LocalUser -Name <account> for accounts no longer in use",
+                  reference="CIS Controls v8 - 5.3")
+
+
+def check_unique_passwords():
+    # Deliberately NOT extracting SAM/password hashes here — doing so safely
+    # requires elevated forensic tooling this agent should not carry.
+    return check("AUTH-10", "Authentication", "No shared passwords between accounts", "high", "warn",
+                  actual="Password hash comparison requires SAM extraction and is not performed by this agent for safety reasons",
+                  remediation="Use a credential audit tool (e.g. Microsoft LAPS reporting) to verify password uniqueness",
+                  reference="CIS Controls v8 - 5.2")
+
+
+def check_dns_filtering():
+    out = run_ps("(Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses) -join ','")
+    known_filtering = ["1.1.1.2", "1.1.1.3", "9.9.9.9", "208.67.222.222", "208.67.220.220"]
+    matched = any(ip in out for ip in known_filtering)
+    status = "pass" if matched else "warn"
+    return check("NET-06", "Network", "DNS filtering service configured", "medium", status,
+                  expected="DNS server matches a known filtering resolver", actual=(out.strip() or "no DNS servers found"),
+                  remediation="Point DNS at a filtering resolver, e.g. Quad9 (9.9.9.9)",
+                  reference="CIS Controls v8 - 9.2")
+
+
+def check_antimalware_deployed():
+    out = run_ps("(Get-MpComputerStatus -ErrorAction SilentlyContinue).AMServiceEnabled")
+    status = "pass" if out.strip().lower() == "true" else "fail"
+    return check("MAL-01", "Malware Defense", "Anti-malware software deployed", "high", status,
+                  expected="Windows Defender (or equivalent) AM service enabled", actual=(out.strip() or "unavailable"),
+                  remediation="Enable Windows Defender or install a managed endpoint AV product",
+                  reference="CIS Controls v8 - 10.1")
+
+
+def check_antimalware_updates():
+    out = run_ps("(Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureAge")
+    try:
+        age_days = int(out.strip())
+    except ValueError:
+        age_days = 999
+    status = "pass" if age_days <= 2 else ("warn" if age_days <= 7 else "fail")
+    return check("MAL-02", "Malware Defense", "Anti-malware signatures up to date", "medium", status,
+                  expected="Signature age <= 2 days", actual=(f"{age_days} days old" if out.strip() else "unavailable"),
+                  remediation="Update-MpSignature, and verify automatic updates are enabled",
+                  reference="CIS Controls v8 - 10.2")
+
+
+def check_autorun_disabled():
+    out = run_ps("(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer' -Name NoDriveTypeAutoRun -ErrorAction SilentlyContinue).NoDriveTypeAutoRun")
+    try:
+        val = int(out.strip())
+    except ValueError:
+        val = 0
+    status = "pass" if val >= 255 else "fail"
+    return check("MAL-03", "Malware Defense", "Autorun/Autoplay disabled for removable media", "low", status,
+                  expected="NoDriveTypeAutoRun = 255 (disabled for all drive types)", actual=(f"value={val}" if out.strip() else "not configured (default = autorun enabled)"),
+                  remediation="Set NoDriveTypeAutoRun to 255 via Group Policy or registry",
+                  reference="CIS Controls v8 - 10.3")
+
+
+def check_backup_job():
+    out = run_ps("(Get-ScheduledTask | Where-Object {$_.TaskName -match 'backup' -or $_.TaskName -match 'wbadmin'}).Count")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        count = 0
+    status = "pass" if count > 0 else "warn"
+    return check("BKP-01", "Data Recovery", "Automated backup job configured", "high", status,
+                  expected="A scheduled backup task is present", actual=f"{count} matching scheduled task(s)",
+                  remediation="Configure Windows Server Backup or a managed backup agent on a schedule",
+                  reference="CIS Controls v8 - 11.2")
+
+
+def check_auto_updates_enabled():
+    out = run_ps("(Get-Service wuauserv -ErrorAction SilentlyContinue).StartType")
+    status = "pass" if out.strip() in ("Automatic", "AutomaticDelayedStart") else "warn"
+    return check("SYS-05", "System", "Automatic OS patch management enabled", "high", status,
+                  expected="Windows Update service (wuauserv) set to Automatic", actual=(out.strip() or "unknown"),
+                  remediation="Set-Service wuauserv -StartupType Automatic, and configure Windows Update policy",
+                  reference="CIS Controls v8 - 7.3")
+
+
+
+
+
+
+
+
+
 # ---------------------------------------------------------------------------
 # Authentication checks
 # ---------------------------------------------------------------------------
@@ -310,6 +456,10 @@ ALL_CHECKS = [
     check_firewall, check_open_ports, check_smb1, check_rdp_nla, check_insecure_services,
     check_audit_logging, check_security_log, check_log_retention, check_log_access,
     check_updates, check_unnecessary_services, check_sam_permissions, check_screen_lock,
+    check_software_inventory, check_disk_encryption, check_default_accounts,
+    check_account_inventory, check_dormant_accounts, check_unique_passwords,
+    check_dns_filtering, check_antimalware_deployed, check_antimalware_updates,
+    check_autorun_disabled, check_backup_job, check_auto_updates_enabled,
 ]
 
 

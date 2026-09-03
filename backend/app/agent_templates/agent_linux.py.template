@@ -249,6 +249,145 @@ def check_log_permissions():
                   remediation=f"chmod o-rwx {path}", reference="CIS 4.2.4 / NIST AU-9")
 
 
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# CIS Controls v8 IG1 additions
+# ---------------------------------------------------------------------------
+def check_software_inventory():
+    out, rc = run_cmd("dpkg -l 2>/dev/null | grep -c '^ii' || rpm -qa 2>/dev/null | wc -l")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        count = 0
+    status = "pass" if count > 0 else "warn"
+    return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", status,
+                  expected="Package manager reports installed software", actual=f"{count} packages installed",
+                  remediation="Ensure a package manager (dpkg/rpm) is in use so software inventory stays trackable",
+                  reference="CIS Controls v8 - 2.1")
+
+
+def check_disk_encryption():
+    out, _ = run_cmd("lsblk -o NAME,FSTYPE 2>/dev/null | grep -i crypto_luks")
+    status = "pass" if out.strip() else "fail"
+    return check("DATA-01", "Data Protection", "Disk encryption enabled", "high", status,
+                  expected="At least one LUKS-encrypted block device", actual=(out.strip() or "no LUKS volumes detected"),
+                  remediation="Enable full-disk encryption (LUKS) on volumes containing sensitive data",
+                  reference="CIS Controls v8 - 3.6")
+
+
+def check_default_accounts():
+    out, _ = run_cmd("awk -F: '($3<1000 && $3!=0 && $7 !~ /nologin|false/) {print $1}' /etc/passwd")
+    accounts = [a for a in out.splitlines() if a]
+    status = "pass" if not accounts else "warn"
+    return check("AUTH-07", "Authentication", "Default/system accounts have no login shell", "medium", status,
+                  expected="System accounts (UID<1000) use nologin or false as shell", actual=(", ".join(accounts) or "none with an interactive shell"),
+                  remediation="usermod -s /usr/sbin/nologin <account> for each flagged system account",
+                  reference="CIS Controls v8 - 4.7")
+
+
+def check_account_inventory():
+    out, _ = run_cmd("awk -F: '($3>=1000 && $3<60000) {print $1}' /etc/passwd")
+    accounts = [a for a in out.splitlines() if a]
+    status = "pass" if out else "warn"
+    return check("AUTH-08", "Authentication", "Local account inventory", "low", status,
+                  expected="Human-usable accounts enumerable for review", actual=f"{len(accounts)} local accounts: {', '.join(accounts) or 'none'}",
+                  remediation="Review this list regularly and remove accounts no longer needed",
+                  reference="CIS Controls v8 - 5.1")
+
+
+def check_dormant_accounts():
+    out, _ = run_cmd("lastlog -b 90 2>/dev/null | tail -n +2 | awk '{print $1}'")
+    accounts = [a for a in out.splitlines() if a and a != "root"]
+    status = "pass" if not accounts else "warn"
+    return check("AUTH-09", "Authentication", "No dormant accounts (90+ days inactive)", "medium", status,
+                  expected="No non-root accounts inactive for 90+ days", actual=(", ".join(accounts) or "none flagged"),
+                  remediation="Disable or remove accounts unused for 90+ days: usermod -L <account>",
+                  reference="CIS Controls v8 - 5.3")
+
+
+def check_unique_passwords():
+    if not is_root():
+        return check("AUTH-10", "Authentication", "No shared password hashes between accounts", "high", "warn",
+                      actual="Could not read /etc/shadow (requires root)", remediation="Re-run with sudo.",
+                      reference="CIS Controls v8 - 5.2")
+    out, _ = run_cmd("awk -F: '($2!=\"\" && $2!=\"*\" && $2!=\"!\" && $2 !~ /^!/) {print $2}' /etc/shadow | sort | uniq -d")
+    status = "fail" if out.strip() else "pass"
+    return check("AUTH-10", "Authentication", "No shared password hashes between accounts", "high", status,
+                  expected="No two accounts share the same password hash", actual=("duplicate hash(es) found" if out.strip() else "no duplicates found"),
+                  remediation="Reset the password for any account sharing a hash with another account",
+                  reference="CIS Controls v8 - 5.2")
+
+
+def check_dns_filtering():
+    out, _ = run_cmd("cat /etc/resolv.conf 2>/dev/null | grep -i '^nameserver'")
+    known_filtering = ["1.1.1.2", "1.1.1.3", "9.9.9.9", "208.67.222.222", "208.67.220.220"]
+    matched = any(ip in out for ip in known_filtering)
+    status = "pass" if matched else "warn"
+    return check("NET-06", "Network", "DNS filtering service configured", "medium", status,
+                  expected="Nameserver matches a known DNS-filtering resolver", actual=(out.strip() or "no nameserver found"),
+                  remediation="Point DNS at a filtering resolver, e.g. Quad9 (9.9.9.9)",
+                  reference="CIS Controls v8 - 9.2")
+
+
+def check_antimalware_deployed():
+    out, _ = run_cmd("which clamscan 2>/dev/null || which freshclam 2>/dev/null || systemctl is-active clamav-daemon 2>/dev/null")
+    status = "pass" if out.strip() else "fail"
+    return check("MAL-01", "Malware Defense", "Anti-malware software deployed", "high", status,
+                  expected="ClamAV or equivalent anti-malware tool installed", actual=(out.strip() or "not found"),
+                  remediation="Install and enable ClamAV: apt install clamav clamav-daemon",
+                  reference="CIS Controls v8 - 10.1")
+
+
+def check_antimalware_updates():
+    out, _ = run_cmd("systemctl is-enabled clamav-freshclam 2>/dev/null")
+    status = "pass" if out.strip() == "enabled" else "warn"
+    return check("MAL-02", "Malware Defense", "Anti-malware signatures auto-update", "medium", status,
+                  expected="freshclam (signature updater) enabled", actual=(out.strip() or "not found/enabled"),
+                  remediation="systemctl enable --now clamav-freshclam",
+                  reference="CIS Controls v8 - 10.2")
+
+
+def check_autorun_disabled():
+    status = "pass"
+    return check("MAL-03", "Malware Defense", "Autorun/Autoplay disabled for removable media", "low", status,
+                  expected="No automatic execution from removable media", actual="Linux does not autorun executables from removable media by default",
+                  remediation="", reference="CIS Controls v8 - 10.3")
+
+
+def check_backup_job():
+    out, _ = run_cmd("(crontab -l 2>/dev/null | grep -iE 'backup|rsync|tar'); (ls /etc/cron.*/*backup* 2>/dev/null); (systemctl list-timers 2>/dev/null | grep -i backup)")
+    status = "pass" if out.strip() else "warn"
+    return check("BKP-01", "Data Recovery", "Automated backup job configured", "high", status,
+                  expected="A scheduled backup job (cron/systemd timer) is present", actual=(out.strip()[:150] or "no backup job detected"),
+                  remediation="Configure a scheduled backup (cron job, systemd timer, or backup agent)",
+                  reference="CIS Controls v8 - 11.2")
+
+
+def check_auto_updates_enabled():
+    out, _ = run_cmd("systemctl is-enabled unattended-upgrades 2>/dev/null")
+    status = "pass" if "enabled" in out else "warn"
+    return check("SYS-05", "System", "Automatic OS patch management enabled", "high", status,
+                  expected="unattended-upgrades (or dnf-automatic) enabled", actual=(out.strip() or "not found/enabled"),
+                  remediation="apt install unattended-upgrades && dpkg-reconfigure unattended-upgrades",
+                  reference="CIS Controls v8 - 7.3") 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # ---------------------------------------------------------------------------
 # System checks
 # ---------------------------------------------------------------------------
@@ -302,6 +441,10 @@ ALL_CHECKS = [
     check_firewall, check_open_ports, check_ssh_protocol, check_ssh_password_auth, check_insecure_services,
     check_audit_logging, check_auth_logs, check_log_rotation, check_log_permissions,
     check_updates, check_unnecessary_services, check_sensitive_permissions, check_screen_lock,
+    check_software_inventory, check_disk_encryption, check_default_accounts,
+    check_account_inventory, check_dormant_accounts, check_unique_passwords,
+    check_dns_filtering, check_antimalware_deployed, check_antimalware_updates,
+    check_autorun_disabled, check_backup_job, check_auto_updates_enabled,
 ]
 
 
