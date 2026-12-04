@@ -16,6 +16,7 @@
     <a href="index.html">Welcome</a>
     <a href="dashboard.html">Dashboard</a>
     <a href="add-device.html" class="active">Add Device</a>
+    <a href="#" data-logout>Log out</a>
   </div>
 </div>
 
@@ -54,6 +55,8 @@
     <div class="card-title">Install the security agent</div>
     <div class="card-subtitle">This script is unique to this device — its credentials are already embedded.</div>
 
+    <div id="token-slot"></div>
+
     <div style="margin-top:18px; display:flex; align-items:center; justify-content:space-between; background:var(--surface-alt); border:1px solid var(--border); border-radius:8px; padding:14px 16px;">
       <div>
         <div class="muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">Agent ID</div>
@@ -64,6 +67,12 @@
 
     <div style="margin-top:20px;">
       <button class="btn btn-primary btn-block" id="download-btn">⬇ Download Security Agent</button>
+    </div>
+
+    <div id="checksum-slot" style="display:none; margin-top:14px;">
+      <div class="muted" style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">SHA256 checksum</div>
+      <div class="mono" id="checksum-value" style="font-size:12px; word-break:break-all; margin-top:4px;"></div>
+      <div class="muted" style="font-size:12px; margin-top:6px;">Verify with: <code class="inline" id="checksum-hint">sha256sum agent.py</code></div>
     </div>
 
     <ol class="steps" style="margin-top:28px;">
@@ -90,9 +99,14 @@
 
 <script src="js/config.js"></script>
 <script src="js/api.js"></script>
+<script src="js/auth.js"></script>
 <script>
+if (!Auth.requireAuth()) throw new Error("redirecting to login");
+
 let selectedOs = "linux";
 let createdDevice = null;
+// Device token: held ONLY in this page's memory, never in any storage.
+// It is shown once (below) and cleared when the user dismisses it.
 let createdToken = null;
 let pollTimer = null;
 
@@ -113,7 +127,6 @@ document.getElementById("register-btn").addEventListener("click", async () => {
     const resp = await Api.createDevice(name, selectedOs);
     createdDevice = resp.device;
     createdToken = resp.token;
-    TokenStore.save(createdDevice.id, createdToken);
 
     document.getElementById("form-card").style.display = "none";
     document.getElementById("connect-card").style.display = "block";
@@ -123,6 +136,14 @@ document.getElementById("register-btn").addEventListener("click", async () => {
     const runCmd = selectedOs === "linux" ? "python3 agent_linux.py" : "python agent_windows.py";
     document.getElementById("script-filename").textContent = filename;
     document.getElementById("run-command").textContent = runCmd;
+
+    // One-time token display. Dismissing it clears the in-memory copy, so
+    // the token cannot be retrieved from this page afterwards.
+    const slot = document.getElementById("token-slot");
+    slot.textContent = "";
+    showOneTimeToken(slot, createdToken, {
+      onDismiss: () => { createdToken = null; },
+    });
 
     startPolling();
   } catch (e) {
@@ -143,24 +164,39 @@ document.getElementById("download-btn").addEventListener("click", async () => {
     document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
     toast("Agent script downloaded.");
+
+    const slot = document.getElementById("checksum-slot");
+    const value = document.getElementById("checksum-value");
+    const filename = resp.filename || "agent.py";
+    document.getElementById("checksum-hint").textContent = `sha256sum ${filename}`;
+    if (resp.sha256) {
+      value.textContent = resp.sha256;
+    } else {
+      value.textContent = "— (the backend did not return a checksum for this download)";
+    }
+    slot.style.display = "block";
   } catch (e) {
     toast("Could not generate agent script: " + e.message);
   }
 });
+
+function setPill(device) {
+  const pill = document.getElementById("status-pill");
+  pill.className = "pill " + (device.status === "connected" ? "pill-connected" : "pill-pending");
+  pill.textContent = "";
+  pill.appendChild(el("span", "dot"));
+  pill.appendChild(document.createTextNode(
+    device.status === "connected"
+      ? `🟢 Connected — ${device.os_details || device.os_type}`
+      : "Waiting for agent…"));
+}
 
 function startPolling() {
   clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
     try {
       const device = await Api.getDevice(createdDevice.id);
-      const pill = document.getElementById("status-pill");
-      if (device.status === "connected") {
-        pill.className = "pill pill-connected";
-        pill.innerHTML = `<span class="dot"></span>🟢 Connected — ${device.os_details || device.os_type}`;
-      } else {
-        pill.className = "pill pill-pending";
-        pill.innerHTML = `<span class="dot"></span>Waiting for agent…`;
-      }
+      setPill(device);
     } catch (e) { /* keep polling silently */ }
   }, 3000);
 }

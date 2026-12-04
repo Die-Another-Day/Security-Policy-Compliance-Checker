@@ -1,6 +1,49 @@
 import datetime
+import re
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .scoring import VALID_STATUSES
+
+
+# ---------- Auth ----------
+
+class UserRegister(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _valid_email(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v):
+            raise ValueError("invalid email address")
+        return v
+
+
+class UserLogin(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _valid_email(cls, v: str) -> str:
+        return v.strip().lower()
+
+
+class UserOut(BaseModel):
+    id: str
+    email: str
+    created_at: datetime.datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
 
 
 # ---------- Device ----------
@@ -21,6 +64,7 @@ class DeviceOut(BaseModel):
     last_seen: Optional[datetime.datetime] = None
     created_at: datetime.datetime
     pending_scan: bool
+    token_expires_at: Optional[datetime.datetime] = None
 
     class Config:
         from_attributes = True
@@ -29,6 +73,12 @@ class DeviceOut(BaseModel):
 class DeviceCreateResponse(BaseModel):
     device: DeviceOut
     token: str  # plaintext token, shown ONCE at creation time
+
+
+class DeviceRotateResponse(BaseModel):
+    device: DeviceOut
+    token: str  # plaintext token, shown ONCE at rotation time
+    token_expires_at: datetime.datetime
 
 
 # ---------- Agent <-> Backend ----------
@@ -45,6 +95,9 @@ class AgentHeartbeatResponse(BaseModel):
 
 
 class CheckResultIn(BaseModel):
+    # category/title/severity/remediation/reference are accepted for
+    # backwards compatibility but are IGNORED on submit: the server
+    # overwrites them from the canonical registry (see routers/agent.py).
     category: str
     check_id: str
     title: str
@@ -55,12 +108,26 @@ class CheckResultIn(BaseModel):
     remediation: Optional[str] = None
     reference: Optional[str] = None
 
+    @field_validator("status")
+    @classmethod
+    def _valid_status(cls, v: str) -> str:
+        if v not in VALID_STATUSES:
+            raise ValueError(f"status must be one of: {', '.join(VALID_STATUSES)}")
+        return v
+
 
 class ScanSubmit(BaseModel):
     hostname: Optional[str] = None
     os_details: Optional[str] = None
     agent_version: Optional[str] = None
     results: List[CheckResultIn]
+
+    @field_validator("results")
+    @classmethod
+    def _results_is_list(cls, v):
+        if not isinstance(v, list):
+            raise ValueError("results must be a list")
+        return v
 
 
 # ---------- Scan / Results ----------
@@ -88,11 +155,13 @@ class ScanOut(BaseModel):
     completed_at: Optional[datetime.datetime] = None
     overall_score: Optional[float] = None
     risk_level: Optional[str] = None
+    control_set_version: Optional[str] = None
     total_checks: int
     passed_checks: int
     failed_checks: int
     warning_checks: int
     error_checks: int
+    unevaluated_checks: int = 0
 
     class Config:
         from_attributes = True

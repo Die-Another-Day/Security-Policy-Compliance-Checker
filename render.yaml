@@ -1,0 +1,46 @@
+# Render Blueprint — Security Policy Compliance Checker (Compliancity)
+#
+# Deploy with: Render Dashboard -> New -> Blueprint -> connect this repo.
+# Render reads this file, creates the web service + Postgres database below,
+# and wires DATABASE_URL automatically. See docs/RENDER_DEPLOY.md for the
+# exact click-by-click steps.
+#
+# Local development is unaffected: with no DATABASE_URL set, the backend
+# keeps its default local SQLite file (backend/app/database.py).
+
+services:
+  - type: web
+    name: compliancity-backend
+    runtime: python
+    # The backend also serves the static frontend, so one service is the
+    # whole product. No separate static site is needed.
+    buildCommand: pip install -r backend/requirements.txt
+    # --app-dir backend makes `app.main:app` resolve to backend/app/main.py,
+    # where the FastAPI application object is named `app`.
+    # Render injects $PORT at runtime; the app must listen on it.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --app-dir backend
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        # Fully qualified version required by Render. 3.11.x matches the
+        # Dockerfile base image (python:3.11-slim) and the README's
+        # "Python 3.10+" requirement.
+        value: 3.11.12
+      - key: DATABASE_URL
+        fromDatabase:
+          name: compliancity-db
+          property: connectionString
+      - key: JWT_SECRET
+        # Render generates a random value on first deploy. Used to sign user
+        # JWTs (v2.0.0 auth model). Rotate by regenerating this value in the
+        # dashboard — all existing user sessions are invalidated.
+        generateValue: true
+
+databases:
+  - name: compliancity-db
+    plan: free
+    databaseName: compliancity
+    user: compliancity
+    # Free plan: 1 GB storage. No automated backups — see
+    # docs/RENDER_DEPLOY.md for the manual pg_dump routine and the
+    # free-instance expiry window.

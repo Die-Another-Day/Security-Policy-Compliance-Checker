@@ -5,8 +5,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .database import Base, engine
-from .routers import devices, agent, scans
-from .rules import CHECKS, CATEGORIES
+from .routers import devices, agent, scans, auth
+from .rules import CHECKS, CATEGORIES, CONTROL_SET_VERSION
 
 Base.metadata.create_all(bind=engine)
 
@@ -25,6 +25,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth.router)
 app.include_router(devices.router)
 app.include_router(agent.router)
 app.include_router(scans.router)
@@ -32,7 +33,7 @@ app.include_router(scans.router)
 
 @app.get("/api/rules")
 def get_rules():
-    return {"categories": CATEGORIES, "checks": CHECKS}
+    return {"control_set_version": CONTROL_SET_VERSION, "categories": CATEGORIES, "checks": CHECKS}
 
 
 @app.get("/api/health")

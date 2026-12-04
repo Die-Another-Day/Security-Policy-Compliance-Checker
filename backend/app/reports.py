@@ -1,8 +1,23 @@
 """
 Report builders for HTML and PDF exports. JSON export is handled directly
 in the scans router via the Pydantic schema, so it isn't duplicated here.
+
+XSS note: every agent- or user-supplied string interpolated into the HTML
+report is passed through html.escape first (device name/hostname, check
+titles, categories, expected/actual values, remediations, references).
+The PDF builder needs no escaping: fpdf2 writes literal text into the PDF
+stream and never interprets markup, so values are kept as-is there.
 """
+import html
+
 from fpdf import FPDF
+
+
+def _esc(value) -> str:
+    """Escape an agent/user-supplied value for safe HTML interpolation."""
+    if value is None:
+        return "-"
+    return html.escape(str(value), quote=True)
 
 STATUS_LABEL = {"pass": "PASS", "fail": "FAIL", "warn": "WARNING", "error": "ERROR"}
 
@@ -27,23 +42,36 @@ def build_html_report(scan, device) -> str:
 
     rows_html = ""
     for category, items in groups.items():
-        rows_html += f'<tr class="cat-row"><td colspan="5">{category}</td></tr>'
+        rows_html += f'<tr class="cat-row"><td colspan="5">{_esc(category)}</td></tr>'
         for r in items:
             color = "#1f8a4c" if r.status == "pass" else "#c62828" if r.status == "fail" else "#b7791f" if r.status == "warn" else "#666"
+            details = ""
+            if r.expected or r.actual:
+                details = f'<br><span class="details">Expected: {_esc(r.expected)}<br>Actual: {_esc(r.actual)}</span>'
             rows_html += f"""
             <tr>
-              <td>{r.check_id}</td>
-              <td>{r.title}</td>
-              <td>{r.severity.title()}</td>
-              <td style="color:{color}; font-weight:600;">{STATUS_LABEL.get(r.status, r.status)}</td>
-              <td>{r.remediation or '-'}</td>
+              <td>{_esc(r.check_id)}</td>
+              <td>{_esc(r.title)}{details}</td>
+              <td>{_esc(r.severity.title() if r.severity else r.severity)}</td>
+              <td style="color:{color}; font-weight:600;">{_esc(STATUS_LABEL.get(r.status, r.status))}</td>
+              <td>{_esc(r.remediation) if r.remediation else '-'}<br><span class="details">{_esc(r.reference) if r.reference else ''}</span></td>
             </tr>"""
+
+    device_name = _esc(device.name)
+    device_id = _esc(device.id)
+    hostname = _esc(device.hostname) if getattr(device, "hostname", None) else "-"
+    os_type = _esc(device.os_type.title() if device.os_type else device.os_type)
+    risk_level = _esc(scan.risk_level)
+    scan_id = _esc(scan.id)
+    score = scan.overall_score
+    passed = scan.passed_checks
+    total = scan.total_checks
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Compliance Report - {device.name}</title>
+<title>Compliance Report - {device_name}</title>
 <style>
   body {{ font-family: 'Segoe UI', Arial, sans-serif; background:#f5f7fa; color:#1e293b; margin:0; padding:32px; }}
   .card {{ max-width: 900px; margin: 0 auto; background:#fff; border-radius:12px; padding:32px; box-shadow:0 1px 3px rgba(15,23,42,0.08); }}
@@ -56,6 +84,7 @@ def build_html_report(scan, device) -> str:
   table {{ width:100%; border-collapse:collapse; font-size:13px; }}
   th {{ text-align:left; background:#f1f5f9; padding:8px 10px; font-size:12px; text-transform:uppercase; letter-spacing:0.04em; color:#475569;}}
   td {{ padding:8px 10px; border-bottom:1px solid #eef2f6; vertical-align:top;}}
+  .details {{ font-size:11px; color:#64748b; }}
   tr.cat-row td {{ background:#eef2ff; font-weight:700; color:#334155; padding-top:14px;}}
   footer {{ margin-top:24px; font-size:11px; color:#94a3b8; }}
 </style>
@@ -63,17 +92,17 @@ def build_html_report(scan, device) -> str:
 <body>
   <div class="card">
     <h1>Security Policy Compliance Report</h1>
-    <div class="meta">Device: <strong>{device.name}</strong> ({device.id}) &middot; {device.os_type.title()} &middot; Scan started {started}</div>
+    <div class="meta">Device: <strong>{device_name}</strong> ({device_id}) &middot; Hostname: {hostname} &middot; {os_type} &middot; Scan started {started}</div>
     <div class="score-box">
-      <div class="score-tile"><div class="label">Compliance Score</div><div class="value">{scan.overall_score}%</div></div>
-      <div class="score-tile"><div class="label">Risk Level</div><div class="value">{scan.risk_level}</div></div>
-      <div class="score-tile"><div class="label">Checks</div><div class="value">{scan.passed_checks}/{scan.total_checks} passed</div></div>
+      <div class="score-tile"><div class="label">Compliance Score</div><div class="value">{score}%</div></div>
+      <div class="score-tile"><div class="label">Risk Level</div><div class="value">{risk_level}</div></div>
+      <div class="score-tile"><div class="label">Checks</div><div class="value">{passed}/{total} passed</div></div>
     </div>
     <table>
       <thead><tr><th>Check</th><th>Title</th><th>Severity</th><th>Status</th><th>Remediation</th></tr></thead>
       <tbody>{rows_html}</tbody>
     </table>
-    <footer>Generated by Security Policy Compliance Checker &middot; Scan ID {scan.id}</footer>
+    <footer>Generated by Security Policy Compliance Checker &middot; Scan ID {scan_id}</footer>
   </div>
 </body>
 </html>"""

@@ -13,11 +13,17 @@ Run it with:  python agent_windows.py
 Stop it with: Ctrl+C
 
 Several checks need an elevated (Administrator) PowerShell to read
-accurately. Without elevation those individual checks report a WARNING
-instead of failing the whole run.
+accurately. Without elevation those individual checks report
+"unevaluated" instead of failing the whole run. A check that cannot be
+evaluated (tool missing, no privilege, no data) never returns "pass"
+and never returns "warn" for that reason: it returns "error" when the
+evidence source itself failed, or "unevaluated" when the check is not
+applicable / not runnable in this context (e.g. not elevated, or the
+evidence is only readable as SYSTEM).
 """
 import ctypes
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -72,6 +78,18 @@ def is_admin():
         return False
 
 
+def _strip_marker(out, marker):
+    """Split a run_ps result that ends with `Write-Output '<marker>'`.
+
+    run_ps returns "" both when a command legitimately yields nothing and
+    when PowerShell itself failed, so checks that must tell those apart
+    append a marker line. Returns (lines, ok): ok=False means the marker
+    is absent, i.e. the enumeration itself failed and the result must be
+    "error", never a pass on empty output."""
+    lines = [l for l in (out or "").splitlines() if l.strip() and l.strip() != marker]
+    return lines, marker in (out or "").splitlines()
+
+
 def check(check_id, category, title, severity, status, expected="", actual="", remediation="", reference=""):
     return {
         "check_id": check_id, "category": category, "title": title, "severity": severity,
@@ -84,50 +102,92 @@ def check(check_id, category, title, severity, status, expected="", actual="", r
 
 
 
-
-
-
-
 # ---------------------------------------------------------------------------
 # CIS Controls v8 IG1 additions
 # ---------------------------------------------------------------------------
 def check_software_inventory():
     out = run_ps("(Get-Package -ErrorAction SilentlyContinue | Measure-Object).Count")
+    if not out.strip():
+        return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", "error",
+                      expected="Get-Package reports installed software",
+                      actual="Get-Package returned no output (package enumeration failed)",
+                      remediation="Ensure Windows Package Management can enumerate installed software",
+                      reference="CIS Controls v8 - 2.1")
     try:
         count = int(out.strip())
     except ValueError:
-        count = 0
-    status = "pass" if count > 0 else "warn"
-    return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", status,
+        return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", "error",
+                      expected="Get-Package reports installed software",
+                      actual=f"Unparsable package count: {out.strip()!r}",
+                      remediation="Ensure Windows Package Management can enumerate installed software",
+                      reference="CIS Controls v8 - 2.1")
+    if count == 0:
+        return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", "error",
+                      expected="Get-Package reports installed software",
+                      actual="Get-Package reported 0 packages (enumeration failed)",
+                      remediation="Ensure Windows Package Management can enumerate installed software",
+                      reference="CIS Controls v8 - 2.1")
+    return check("SFT-01", "Asset & Software Inventory", "Installed software inventory available", "low", "pass",
                   expected="Get-Package reports installed software", actual=f"{count} packages installed",
                   remediation="Ensure Windows Package Management can enumerate installed software",
                   reference="CIS Controls v8 - 2.1")
 
 
 def check_disk_encryption():
-    out = run_ps("(Get-BitLockerVolume -MountPoint 'C:' -ErrorAction SilentlyContinue).ProtectionStatus")
-    status = "pass" if out.strip() == "1" else "fail"
-    return check("DATA-01", "Data Protection", "Disk encryption enabled (BitLocker)", "high", status,
-                  expected="BitLocker ProtectionStatus = On for C:", actual=(out.strip() or "BitLocker unavailable/off"),
+    out = run_ps("(Get-BitLockerVolume -MountPoint 'C:' -ErrorAction SilentlyContinue).ProtectionStatus; Write-Output 'BITLOCKER-ENUM-OK'")
+    lines, ok = _strip_marker(out, "BITLOCKER-ENUM-OK")
+    if not ok:
+        return check("DATA-01", "Data Protection", "Disk encryption enabled", "high", "error",
+                      expected="BitLocker ProtectionStatus = On for C:",
+                      actual="BitLocker query failed (no output)",
+                      remediation="Run as Administrator and ensure the BitLocker cmdlets are available",
+                      reference="CIS Controls v8 - 3.6")
+    value = lines[0].strip() if lines else ""
+    status = "pass" if value == "1" else "fail"
+    return check("DATA-01", "Data Protection", "Disk encryption enabled", "high", status,
+                  expected="BitLocker ProtectionStatus = On for C:", actual=(f"ProtectionStatus={value}" if value else "BitLocker unavailable/off"),
                   remediation="Enable BitLocker via Control Panel > BitLocker Drive Encryption",
                   reference="CIS Controls v8 - 3.6")
 
 
 def check_default_accounts():
-    out = run_ps("(Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue).Enabled")
-    disabled = out.strip().lower() == "false"
+    # Canonical title is "Default/system accounts have no login shell";
+    # on Windows that control is the built-in Guest account (see rules.py
+    # remediation: "disable the built-in Guest account on Windows").
+    out = run_ps("(Get-LocalUser -Name 'Guest' -ErrorAction SilentlyContinue).Enabled; Write-Output 'GUEST-ENUM-OK'")
+    lines, ok = _strip_marker(out, "GUEST-ENUM-OK")
+    if not ok:
+        return check("AUTH-07", "Authentication", "Default/system accounts have no login shell", "medium", "error",
+                      expected="Built-in Guest account disabled",
+                      actual="Guest account query failed (no output)",
+                      remediation="Run as Administrator and ensure the LocalAccounts module is available",
+                      reference="CIS Controls v8 - 4.7")
+    value = lines[0].strip().lower() if lines else ""
+    if not value:
+        return check("AUTH-07", "Authentication", "Default/system accounts have no login shell", "medium", "error",
+                      expected="Built-in Guest account disabled",
+                      actual="Guest account query returned no value",
+                      remediation="Disable-LocalUser -Name 'Guest'",
+                      reference="CIS Controls v8 - 4.7")
+    disabled = value == "false"
     status = "pass" if disabled else "fail"
-    return check("AUTH-07", "Authentication", "Default Guest account disabled", "medium", status,
-                  expected="Built-in Guest account disabled", actual=(f"Enabled={out.strip()}" if out.strip() else "unknown"),
+    return check("AUTH-07", "Authentication", "Default/system accounts have no login shell", "medium", status,
+                  expected="Built-in Guest account disabled", actual=f"Enabled={value}",
                   remediation="Disable-LocalUser -Name 'Guest'",
                   reference="CIS Controls v8 - 4.7")
 
 
 def check_account_inventory():
-    out = run_ps("(Get-LocalUser | Select-Object -ExpandProperty Name) -join ', '")
-    status = "pass" if out.strip() else "warn"
-    return check("AUTH-08", "Authentication", "Local account inventory", "low", status,
-                  expected="Local accounts enumerable for review", actual=(out.strip() or "none"),
+    out = run_ps("(Get-LocalUser | Select-Object -ExpandProperty Name) -join ', '; Write-Output 'USER-ENUM-OK'")
+    lines, ok = _strip_marker(out, "USER-ENUM-OK")
+    if not ok or not lines:
+        return check("AUTH-08", "Authentication", "Local account inventory", "low", "error",
+                      expected="Local accounts enumerable for review",
+                      actual="Local user enumeration failed (no output)",
+                      remediation="Run as Administrator and ensure the LocalAccounts module is available",
+                      reference="CIS Controls v8 - 5.1")
+    return check("AUTH-08", "Authentication", "Local account inventory", "low", "pass",
+                  expected="Local accounts enumerable for review", actual=", ".join(lines),
                   remediation="Review this list regularly and remove accounts no longer needed",
                   reference="CIS Controls v8 - 5.1")
 
@@ -136,9 +196,15 @@ def check_dormant_accounts():
     out = run_ps(
         "$cutoff=(Get-Date).AddDays(-90); "
         "Get-LocalUser | Where-Object {$_.Enabled -eq $true -and $_.LastLogon -ne $null -and $_.LastLogon -lt $cutoff} | "
-        "Select-Object -ExpandProperty Name"
+        "Select-Object -ExpandProperty Name; Write-Output 'DORMANT-ENUM-OK'"
     )
-    accounts = [a for a in out.splitlines() if a.strip()]
+    accounts, ok = _strip_marker(out, "DORMANT-ENUM-OK")
+    if not ok:
+        return check("AUTH-09", "Authentication", "No dormant accounts (90+ days inactive)", "medium", "error",
+                      expected="No enabled accounts inactive for 90+ days",
+                      actual="Local user enumeration failed (no output)",
+                      remediation="Run as Administrator and ensure the LocalAccounts module is available",
+                      reference="CIS Controls v8 - 5.3")
     status = "pass" if not accounts else "warn"
     return check("AUTH-09", "Authentication", "No dormant accounts (90+ days inactive)", "medium", status,
                   expected="No enabled accounts inactive for 90+ days", actual=(", ".join(accounts) or "none flagged"),
@@ -147,43 +213,117 @@ def check_dormant_accounts():
 
 
 def check_unique_passwords():
-    # Deliberately NOT extracting SAM/password hashes here — doing so safely
-    # requires elevated forensic tooling this agent should not carry.
-    return check("AUTH-10", "Authentication", "No shared passwords between accounts", "high", "warn",
-                  actual="Password hash comparison requires SAM extraction and is not performed by this agent for safety reasons",
-                  remediation="Use a credential audit tool (e.g. Microsoft LAPS reporting) to verify password uniqueness",
+    # LIMITATION (documented, not a silent pass): Windows exposes no
+    # built-in cmdlet for password hashes. The hashes live in the SAM
+    # hive, encrypted with the SYSTEM boot key, and are only readable by
+    # the SYSTEM account — an Administrator token alone gets "Access is
+    # denied" on HKLM\SAM. Comparing hashes would need a SAM hive parser
+    # (e.g. DSInternals-style), which this stdlib-only agent does not
+    # bundle, and extracting hashes into the agent would be a credential-
+    # handling risk. So: probe whether SAM is even readable from this
+    # token, and in every case return "unevaluated" — never a permanent
+    # hardcoded warn, and never a pass on zero evidence.
+    if not is_admin():
+        return check("AUTH-10", "Authentication", "No shared password hashes between accounts", "high", "unevaluated",
+                      expected="No two accounts share the same password hash",
+                      actual="Not elevated: SAM hashes are only readable as SYSTEM/Administrator",
+                      remediation="Re-run as Administrator; for a definitive result run as SYSTEM and use a credential-audit tool (e.g. DSInternals) to compare hashes",
+                      reference="CIS Controls v8 - 5.2")
+    probe = run_ps("reg query \"HKLM\\SAM\\SAM\\Domains\\Account\" 2>$null")
+    if not probe.strip() or "ERROR" in probe:
+        actual = ("SAM hive not readable from this token (Administrator is not SYSTEM; "
+                  "hash comparison requires running as SYSTEM plus a SAM hive parser this agent does not bundle) — no hashes were extracted or compared")
+    else:
+        actual = ("SAM hive is readable from this token, but comparing password hashes requires "
+                  "a SAM hive parser this agent does not bundle — no hashes were extracted or compared")
+    return check("AUTH-10", "Authentication", "No shared password hashes between accounts", "high", "unevaluated",
+                  expected="No two accounts share the same password hash",
+                  actual=actual,
+                  remediation="Run a credential audit as SYSTEM (e.g. DSInternals / LAPS reporting) to verify password uniqueness",
                   reference="CIS Controls v8 - 5.2")
 
 
 def check_dns_filtering():
-    out = run_ps("(Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses) -join ','")
+    out = run_ps("(Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses) -join ','; Write-Output 'DNS-ENUM-OK'")
+    lines, ok = _strip_marker(out, "DNS-ENUM-OK")
+    if not ok:
+        return check("NET-06", "Network", "DNS filtering service configured", "medium", "error",
+                      expected="DNS server matches a known filtering resolver",
+                      actual="DNS server enumeration failed (no output)",
+                      remediation="Run as Administrator and ensure the DnsClient module is available",
+                      reference="CIS Controls v8 - 9.2")
+    servers = ",".join(lines).strip().strip(",")
+    if not servers:
+        return check("NET-06", "Network", "DNS filtering service configured", "medium", "fail",
+                      expected="DNS server matches a known filtering resolver",
+                      actual="No DNS server addresses configured",
+                      remediation="Point DNS at a filtering resolver, e.g. Quad9 (9.9.9.9)",
+                      reference="CIS Controls v8 - 9.2")
     known_filtering = ["1.1.1.2", "1.1.1.3", "9.9.9.9", "208.67.222.222", "208.67.220.220"]
-    matched = any(ip in out for ip in known_filtering)
+    matched = any(ip in servers for ip in known_filtering)
     status = "pass" if matched else "warn"
     return check("NET-06", "Network", "DNS filtering service configured", "medium", status,
-                  expected="DNS server matches a known filtering resolver", actual=(out.strip() or "no DNS servers found"),
+                  expected="DNS server matches a known filtering resolver", actual=servers,
                   remediation="Point DNS at a filtering resolver, e.g. Quad9 (9.9.9.9)",
                   reference="CIS Controls v8 - 9.2")
 
 
 def check_antimalware_deployed():
-    out = run_ps("(Get-MpComputerStatus -ErrorAction SilentlyContinue).AMServiceEnabled")
-    status = "pass" if out.strip().lower() == "true" else "fail"
+    out = run_ps("(Get-MpComputerStatus -ErrorAction SilentlyContinue).AMServiceEnabled; Write-Output 'MP-ENUM-OK'")
+    lines, ok = _strip_marker(out, "MP-ENUM-OK")
+    if not ok:
+        return check("MAL-01", "Malware Defense", "Anti-malware software deployed", "high", "error",
+                      expected="Windows Defender (or equivalent) AM service enabled",
+                      actual="Defender status query failed (no output)",
+                      remediation="Run as Administrator and ensure the Defender cmdlets are available",
+                      reference="CIS Controls v8 - 10.1")
+    value = lines[0].strip().lower() if lines else ""
+    status = "pass" if value == "true" else "fail"
     return check("MAL-01", "Malware Defense", "Anti-malware software deployed", "high", status,
-                  expected="Windows Defender (or equivalent) AM service enabled", actual=(out.strip() or "unavailable"),
+                  expected="Windows Defender (or equivalent) AM service enabled", actual=(f"AMServiceEnabled={value}" if value else "Defender unavailable"),
                   remediation="Enable Windows Defender or install a managed endpoint AV product",
                   reference="CIS Controls v8 - 10.1")
 
 
 def check_antimalware_updates():
-    out = run_ps("(Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureAge")
+    # Canonical title is "signatures AUTO-UPDATE", so check the update
+    # mechanism, not just freshness: Get-MpPreference SignatureUpdateInterval
+    # (hours between automatic signature updates; 0/disabled = no automatic
+    # updates). Signature age is used as corroborating evidence.
+    interval_out = run_ps("(Get-MpPreference -ErrorAction SilentlyContinue).SignatureUpdateInterval")
+    if not interval_out.strip():
+        return check("MAL-02", "Malware Defense", "Anti-malware signatures auto-update", "medium", "unevaluated",
+                      expected="Automatic signature updates enabled (SignatureUpdateInterval > 0) and signatures fresh",
+                      actual="Could not read Defender SignatureUpdateInterval (Defender unavailable or query failed)",
+                      remediation="Enable Windows Defender and confirm automatic signature updates are configured",
+                      reference="CIS Controls v8 - 10.2")
     try:
-        age_days = int(out.strip())
+        interval = int(interval_out.strip())
     except ValueError:
-        age_days = 999
+        return check("MAL-02", "Malware Defense", "Anti-malware signatures auto-update", "medium", "error",
+                      expected="Automatic signature updates enabled (SignatureUpdateInterval > 0) and signatures fresh",
+                      actual=f"Unparsable SignatureUpdateInterval: {interval_out.strip()!r}",
+                      remediation="Check Defender preferences via Get-MpPreference",
+                      reference="CIS Controls v8 - 10.2")
+    if interval <= 0:
+        return check("MAL-02", "Malware Defense", "Anti-malware signatures auto-update", "medium", "fail",
+                      expected="Automatic signature updates enabled (SignatureUpdateInterval > 0) and signatures fresh",
+                      actual="Automatic signature updates disabled (SignatureUpdateInterval=0)",
+                      remediation="Set-MpPreference -SignatureUpdateInterval 8 (hours) and verify automatic updates are enabled",
+                      reference="CIS Controls v8 - 10.2")
+    age_out = run_ps("(Get-MpComputerStatus -ErrorAction SilentlyContinue).AntivirusSignatureAge")
+    try:
+        age_days = int(age_out.strip())
+    except ValueError:
+        return check("MAL-02", "Malware Defense", "Anti-malware signatures auto-update", "medium", "error",
+                      expected="Automatic signature updates enabled (SignatureUpdateInterval > 0) and signatures fresh",
+                      actual=f"Auto-update interval is {interval}h but signature age could not be read: {age_out.strip()!r}",
+                      remediation="Update-MpSignature, and verify automatic updates are enabled",
+                      reference="CIS Controls v8 - 10.2")
     status = "pass" if age_days <= 2 else ("warn" if age_days <= 7 else "fail")
-    return check("MAL-02", "Malware Defense", "Anti-malware signatures up to date", "medium", status,
-                  expected="Signature age <= 2 days", actual=(f"{age_days} days old" if out.strip() else "unavailable"),
+    return check("MAL-02", "Malware Defense", "Anti-malware signatures auto-update", "medium", status,
+                  expected="Automatic signature updates enabled (SignatureUpdateInterval > 0) and signature age <= 2 days",
+                  actual=f"SignatureUpdateInterval={interval}h, signature age {age_days} days",
                   remediation="Update-MpSignature, and verify automatic updates are enabled",
                   reference="CIS Controls v8 - 10.2")
 
@@ -203,10 +343,20 @@ def check_autorun_disabled():
 
 def check_backup_job():
     out = run_ps("(Get-ScheduledTask | Where-Object {$_.TaskName -match 'backup' -or $_.TaskName -match 'wbadmin'}).Count")
+    if not out.strip():
+        return check("BKP-01", "Data Recovery", "Automated backup job configured", "high", "error",
+                      expected="A scheduled backup task is present",
+                      actual="Scheduled-task enumeration failed (no output)",
+                      remediation="Run as Administrator and check scheduled tasks for a backup job",
+                      reference="CIS Controls v8 - 11.2")
     try:
         count = int(out.strip())
     except ValueError:
-        count = 0
+        return check("BKP-01", "Data Recovery", "Automated backup job configured", "high", "error",
+                      expected="A scheduled backup task is present",
+                      actual=f"Unparsable backup task count: {out.strip()!r}",
+                      remediation="Configure Windows Server Backup or a managed backup agent on a schedule",
+                      reference="CIS Controls v8 - 11.2")
     status = "pass" if count > 0 else "warn"
     return check("BKP-01", "Data Recovery", "Automated backup job configured", "high", status,
                   expected="A scheduled backup task is present", actual=f"{count} matching scheduled task(s)",
@@ -216,20 +366,17 @@ def check_backup_job():
 
 def check_auto_updates_enabled():
     out = run_ps("(Get-Service wuauserv -ErrorAction SilentlyContinue).StartType")
+    if not out.strip():
+        return check("SYS-05", "System", "Automatic OS patch management enabled", "high", "unevaluated",
+                      expected="Windows Update service (wuauserv) set to Automatic",
+                      actual="Windows Update service state could not be read",
+                      remediation="Run as Administrator and check the wuauserv service",
+                      reference="CIS Controls v8 - 7.3")
     status = "pass" if out.strip() in ("Automatic", "AutomaticDelayedStart") else "warn"
     return check("SYS-05", "System", "Automatic OS patch management enabled", "high", status,
-                  expected="Windows Update service (wuauserv) set to Automatic", actual=(out.strip() or "unknown"),
+                  expected="Windows Update service (wuauserv) set to Automatic", actual=out.strip(),
                   remediation="Set-Service wuauserv -StartupType Automatic, and configure Windows Update policy",
                   reference="CIS Controls v8 - 7.3")
-
-
-
-
-
-
-
-
-
 
 
 
@@ -243,61 +390,165 @@ def check_auto_updates_enabled():
 # Authentication checks
 # ---------------------------------------------------------------------------
 def check_password_complexity():
+    # Parse the minimum length as an INTEGER. The old code passed if the
+    # substring "12" or "14" appeared anywhere in `net accounts` output —
+    # e.g. a "Maximum password age (days): 12" line passed a host whose
+    # minimum length was 7.
     out = run_ps("(net accounts) -join '`n'")
-    status = "pass" if "12" in out or "14" in out else "warn"
+    if not out.strip():
+        return check("AUTH-01", "Authentication", "Password complexity policy", "high", "error",
+                      expected="Minimum password length >= 12 (Local Security Policy)",
+                      actual="net accounts returned no output",
+                      remediation="Run as Administrator and check the local security policy",
+                      reference="CIS 5.4.1 / NIST IA-5")
+    m = re.search(r"Minimum password length\s*:?\s*(\d+)", out)
+    if not m:
+        return check("AUTH-01", "Authentication", "Password complexity policy", "high", "error",
+                      expected="Minimum password length >= 12 (Local Security Policy)",
+                      actual=f"Could not parse 'Minimum password length' from net accounts output: {out[:200]!r}",
+                      remediation="Set minimum password length to 12+ via secpol.msc or Group Policy",
+                      reference="CIS 5.4.1 / NIST IA-5")
+    length = int(m.group(1))
+    status = "pass" if length >= 12 else ("warn" if length >= 8 else "fail")
     return check("AUTH-01", "Authentication", "Password complexity policy", "high", status,
-                  expected="Minimum password length >= 12 (Local Security Policy)", actual=(out[:200] or "net accounts unavailable"),
+                  expected="Minimum password length >= 12 (Local Security Policy)", actual=f"Minimum password length={length}",
                   remediation="Set minimum password length to 12+ via secpol.msc or Group Policy",
                   reference="CIS 5.4.1 / NIST IA-5")
 
 
 def check_password_expiration():
+    # Parse the VALUE, not the line's mere presence: the old code passed
+    # whenever the "Maximum password age" line existed, even at 365 days
+    # or "Unlimited".
     out = run_ps("(net accounts | Select-String 'Maximum password age')")
-    status = "pass" if out else "warn"
+    if not out.strip():
+        return check("AUTH-02", "Authentication", "Password expiration policy", "medium", "error",
+                      expected="Maximum password age <= 90 days",
+                      actual="net accounts returned no 'Maximum password age' line",
+                      remediation="Set maximum password age via Local Security Policy / Group Policy",
+                      reference="CIS 5.4.1 / NIST IA-5")
+    if "Unlimited" in out:
+        return check("AUTH-02", "Authentication", "Password expiration policy", "medium", "fail",
+                      expected="Maximum password age <= 90 days",
+                      actual="Maximum password age is Unlimited (passwords never expire)",
+                      remediation="Set maximum password age via Local Security Policy / Group Policy",
+                      reference="CIS 5.4.1 / NIST IA-5")
+    m = re.search(r"(\d+)", out)
+    if not m:
+        return check("AUTH-02", "Authentication", "Password expiration policy", "medium", "error",
+                      expected="Maximum password age <= 90 days",
+                      actual=f"Could not parse a day count from: {out.strip()!r}",
+                      remediation="Set maximum password age via Local Security Policy / Group Policy",
+                      reference="CIS 5.4.1 / NIST IA-5")
+    days = int(m.group(1))
+    status = "pass" if 0 < days <= 90 else "fail"
     return check("AUTH-02", "Authentication", "Password expiration policy", "medium", status,
-                  expected="Maximum password age <= 90 days", actual=(out or "unavailable"),
+                  expected="Maximum password age <= 90 days", actual=f"Maximum password age={days} days",
                   remediation="Set maximum password age via Local Security Policy / Group Policy",
                   reference="CIS 5.4.1 / NIST IA-5")
 
 
 def check_account_lockout():
+    # Parse the threshold VALUE: "Lockout threshold: 0" and "Never" both
+    # mean lockout is disabled, and a threshold of 10 is weaker than the
+    # required 5 — the old code passed on any non-"Never" line.
     out = run_ps("(net accounts | Select-String 'Lockout threshold')")
-    status = "pass" if out and "Never" not in out else "fail"
+    if not out.strip():
+        return check("AUTH-03", "Authentication", "Account lockout threshold", "high", "error",
+                      expected="Lockout threshold set (1–5 attempts)",
+                      actual="net accounts returned no 'Lockout threshold' line",
+                      remediation="Set Account lockout threshold via Local Security Policy",
+                      reference="CIS 5.4.2 / NIST AC-7")
+    if "Never" in out:
+        return check("AUTH-03", "Authentication", "Account lockout threshold", "high", "fail",
+                      expected="Lockout threshold set (1–5 attempts)",
+                      actual="Lockout threshold is Never (account lockout disabled)",
+                      remediation="Set Account lockout threshold via Local Security Policy",
+                      reference="CIS 5.4.2 / NIST AC-7")
+    m = re.search(r"(\d+)", out)
+    if not m:
+        return check("AUTH-03", "Authentication", "Account lockout threshold", "high", "error",
+                      expected="Lockout threshold set (1–5 attempts)",
+                      actual=f"Could not parse a threshold from: {out.strip()!r}",
+                      remediation="Set Account lockout threshold via Local Security Policy",
+                      reference="CIS 5.4.2 / NIST AC-7")
+    threshold = int(m.group(1))
+    status = "pass" if 1 <= threshold <= 5 else "fail"
     return check("AUTH-03", "Authentication", "Account lockout threshold", "high", status,
-                  expected="Lockout threshold set (e.g. 5 attempts)", actual=(out or "not set"),
+                  expected="Lockout threshold set (1–5 attempts)", actual=f"Lockout threshold={threshold} attempt(s)",
                   remediation="Set Account lockout threshold via Local Security Policy",
                   reference="CIS 5.4.2 / NIST AC-7")
 
 
 def check_admin_account():
-    out = run_ps("Get-LocalUser -Name 'Administrator' | Select-Object -ExpandProperty Enabled")
-    disabled = out.strip().lower() == "false"
+    # Canonical title is "Direct root/administrator login disabled"; on
+    # Windows that control is the built-in Administrator account (see
+    # rules.py remediation).
+    out = run_ps("Get-LocalUser -Name 'Administrator' | Select-Object -ExpandProperty Enabled; Write-Output 'ADMIN-ACCT-ENUM-OK'")
+    lines, ok = _strip_marker(out, "ADMIN-ACCT-ENUM-OK")
+    if not ok:
+        return check("AUTH-04", "Authentication", "Direct root/administrator login disabled", "critical", "error",
+                      expected="Built-in Administrator account disabled",
+                      actual="Administrator account query failed (no output)",
+                      remediation="Run as Administrator and ensure the LocalAccounts module is available",
+                      reference="CIS 5.2.10 / NIST AC-6")
+    value = lines[0].strip().lower() if lines else ""
+    if not value:
+        return check("AUTH-04", "Authentication", "Direct root/administrator login disabled", "critical", "error",
+                      expected="Built-in Administrator account disabled",
+                      actual="Administrator account query returned no value",
+                      remediation="Disable-LocalUser -Name 'Administrator' and use named admin accounts with UAC",
+                      reference="CIS 5.2.10 / NIST AC-6")
+    disabled = value == "false"
     status = "pass" if disabled else "fail"
-    return check("AUTH-04", "Authentication", "Built-in Administrator account disabled", "critical", status,
-                  expected="Built-in Administrator account disabled", actual=(f"Enabled={out}" or "unknown"),
+    return check("AUTH-04", "Authentication", "Direct root/administrator login disabled", "critical", status,
+                  expected="Built-in Administrator account disabled", actual=f"Enabled={value}",
                   remediation="Disable-LocalUser -Name 'Administrator' and use named admin accounts with UAC",
                   reference="CIS 5.2.10 / NIST AC-6")
 
 
 def check_empty_passwords():
     if not is_admin():
-        return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", "warn",
+        return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", "unevaluated",
+                      expected="No local accounts with PasswordRequired=false",
                       actual="Requires an elevated PowerShell to enumerate accurately",
                       remediation="Re-run the agent as Administrator.", reference="CIS 5.2.9 / NIST IA-5")
-    out = run_ps("Get-LocalUser | Where-Object {$_.PasswordRequired -eq $false} | Select-Object -ExpandProperty Name")
-    status = "pass" if not out.strip() else "fail"
+    out = run_ps("Get-LocalUser | Where-Object {$_.PasswordRequired -eq $false} | Select-Object -ExpandProperty Name; Write-Output 'EMPTY-PW-ENUM-OK'")
+    names, ok = _strip_marker(out, "EMPTY-PW-ENUM-OK")
+    if not ok:
+        return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", "error",
+                      expected="No local accounts with PasswordRequired=false",
+                      actual="Local user enumeration failed (no output)",
+                      remediation="Run as Administrator and ensure the LocalAccounts module is available",
+                      reference="CIS 5.2.9 / NIST IA-5")
+    status = "pass" if not names else "fail"
     return check("AUTH-05", "Authentication", "No accounts with empty passwords", "critical", status,
-                  expected="No local accounts with PasswordRequired=false", actual=(out or "none found"),
+                  expected="No local accounts with PasswordRequired=false", actual=(", ".join(names) or "none found"),
                   remediation="Set-LocalUser -PasswordRequired $true for any flagged account",
                   reference="CIS 5.2.9 / NIST IA-5")
 
 
 def check_admin_accounts():
-    out = run_ps("Get-LocalGroupMember -Group 'Administrators' | Select-Object -ExpandProperty Name")
-    members = [m for m in out.splitlines() if m.strip()]
+    # Renamed AUTH-06 -> AUTH-11: rules.py AUTH-06 is "No unauthorized UID 0
+    # accounts" (Linux-only meaning); on Windows this check is the minimal
+    # local Administrators group, a different control.
+    out = run_ps("Get-LocalGroupMember -Group 'Administrators' | Select-Object -ExpandProperty Name; Write-Output 'ADMIN-ENUM-OK'")
+    members, ok = _strip_marker(out, "ADMIN-ENUM-OK")
+    if not ok:
+        return check("AUTH-11", "Authentication", "Minimal local Administrators group", "critical", "error",
+                      expected="Only necessary accounts in the local Administrators group",
+                      actual="Administrators group enumeration failed (no output)",
+                      remediation="Run as Administrator and ensure the LocalAccounts module is available",
+                      reference="CIS 6.2.9 / NIST AC-6")
+    if not members:
+        return check("AUTH-11", "Authentication", "Minimal local Administrators group", "critical", "error",
+                      expected="Only necessary accounts in the local Administrators group",
+                      actual="Enumeration succeeded but returned no administrators (unexpected — at least one must exist)",
+                      remediation="Check the local Administrators group membership",
+                      reference="CIS 6.2.9 / NIST AC-6")
     status = "pass" if len(members) <= 2 else "warn"
-    return check("AUTH-06", "Authentication", "Minimal local Administrators group membership", "critical", status,
-                  expected="Only necessary accounts in the local Administrators group", actual=(", ".join(members) or "unknown"),
+    return check("AUTH-11", "Authentication", "Minimal local Administrators group", "critical", status,
+                  expected="Only necessary accounts in the local Administrators group", actual=", ".join(members),
                   remediation="Remove unnecessary accounts from the Administrators group",
                   reference="CIS 6.2.9 / NIST AC-6")
 
@@ -307,20 +558,45 @@ def check_admin_accounts():
 # ---------------------------------------------------------------------------
 def check_firewall():
     out = run_ps("(Get-NetFirewallProfile | Select-Object Name,Enabled | Format-Table -HideTableHeaders | Out-String)")
-    active = "True" in out
-    status = "pass" if active else "fail"
-    return check("NET-01", "Network", "Host firewall enabled", "critical", status,
-                  expected="All firewall profiles enabled", actual=(out.strip()[:150] or "unknown"),
+    if not out.strip():
+        return check("NET-01", "Network", "Host firewall enabled", "critical", "error",
+                      expected="All firewall profiles enabled",
+                      actual="Firewall profile query failed (no output)",
+                      remediation="Run as Administrator and check Get-NetFirewallProfile",
+                      reference="CIS 3.5 / NIST SC-7")
+    if "False" in out:
+        return check("NET-01", "Network", "Host firewall enabled", "critical", "fail",
+                      expected="All firewall profiles enabled", actual=out.strip()[:150],
+                      remediation="Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True",
+                      reference="CIS 3.5 / NIST SC-7")
+    if "True" not in out:
+        return check("NET-01", "Network", "Host firewall enabled", "critical", "error",
+                      expected="All firewall profiles enabled",
+                      actual=f"Unparsable firewall profile output: {out.strip()[:150]!r}",
+                      remediation="Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True",
+                      reference="CIS 3.5 / NIST SC-7")
+    return check("NET-01", "Network", "Host firewall enabled", "critical", "pass",
+                  expected="All firewall profiles enabled", actual=out.strip()[:150],
                   remediation="Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True",
                   reference="CIS 3.5 / NIST SC-7")
 
 
 def check_open_ports():
     out = run_ps("(Get-NetTCPConnection -State Listen | Measure-Object).Count")
+    if not out.strip():
+        return check("NET-02", "Network", "Minimal open listening ports", "high", "error",
+                      expected="<= 8 listening TCP ports for a hardened host",
+                      actual="Listening-port enumeration failed (no output)",
+                      remediation="Run as Administrator and check Get-NetTCPConnection",
+                      reference="CIS 9.1 / NIST CM-7")
     try:
         count = int(out.strip())
     except ValueError:
-        count = 0
+        return check("NET-02", "Network", "Minimal open listening ports", "high", "error",
+                      expected="<= 8 listening TCP ports for a hardened host",
+                      actual=f"Unparsable listening-port count: {out.strip()!r}",
+                      remediation="Disable or firewall off services not required for this host's role",
+                      reference="CIS 9.1 / NIST CM-7")
     status = "pass" if count <= 8 else ("warn" if count <= 15 else "fail")
     return check("NET-02", "Network", "Minimal open listening ports", "high", status,
                   expected="<= 8 listening TCP ports for a hardened host", actual=f"{count} listening ports",
@@ -329,28 +605,79 @@ def check_open_ports():
 
 
 def check_smb1():
+    # Renamed NET-03 -> NET-07: rules.py NET-03 is "SSH protocol hardened"
+    # (Linux-only meaning); on Windows this check is the legacy SMBv1
+    # protocol, a different control. Empty/unavailable output is an error,
+    # never a pass: the old code passed whenever the query returned nothing.
     out = run_ps("(Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction SilentlyContinue).State")
-    status = "pass" if "Disabled" in out or not out else "fail"
-    return check("NET-03", "Network", "Legacy SMBv1 protocol disabled", "high", status,
-                  expected="SMB1Protocol feature disabled", actual=(out or "not present (already disabled)"),
+    if not out.strip():
+        return check("NET-07", "Network", "Legacy SMBv1 protocol disabled", "high", "error",
+                      expected="SMB1Protocol feature disabled",
+                      actual="SMB1 feature state unavailable (query returned no output)",
+                      remediation="Run as Administrator and check Get-WindowsOptionalFeature -FeatureName SMB1Protocol",
+                      reference="CIS 5.2 / NIST SC-8")
+    state = out.strip()
+    if "Disabled" in state:
+        status, actual = "pass", f"SMB1Protocol state={state}"
+    elif "Enabled" in state:
+        status, actual = "fail", f"SMB1Protocol state={state}"
+    else:
+        return check("NET-07", "Network", "Legacy SMBv1 protocol disabled", "high", "error",
+                      expected="SMB1Protocol feature disabled",
+                      actual=f"Unexpected SMB1 feature state: {state!r}",
+                      remediation="Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol",
+                      reference="CIS 5.2 / NIST SC-8")
+    return check("NET-07", "Network", "Legacy SMBv1 protocol disabled", "high", status,
+                  expected="SMB1Protocol feature disabled", actual=actual,
                   remediation="Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol",
                   reference="CIS 5.2 / NIST SC-8")
 
 
 def check_rdp_nla():
-    out = run_ps("(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp').UserAuthentication")
-    status = "pass" if out.strip() == "1" else "warn"
-    return check("NET-04", "Network", "RDP requires Network Level Authentication", "medium", status,
-                  expected="UserAuthentication=1 (NLA required)", actual=(out or "RDP not configured / unavailable"),
+    # Renamed NET-04 -> NET-08: rules.py NET-04 is "SSH password
+    # authentication restricted" (Linux-only meaning); on Windows this
+    # check is RDP Network Level Authentication, a different control.
+    # Missing/unreadable setting is an error, and NLA off is a fail
+    # (the old code warned on both).
+    out = run_ps("(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp' -ErrorAction SilentlyContinue).UserAuthentication")
+    if not out.strip():
+        return check("NET-08", "Network", "RDP requires Network Level Authentication", "medium", "error",
+                      expected="UserAuthentication=1 (NLA required)",
+                      actual="RDP NLA setting could not be read (key missing or query failed)",
+                      remediation="Run as Administrator and check the RDP-Tcp registry key",
+                      reference="CIS 5.2.4 / NIST IA-2")
+    value = out.strip()
+    if value == "1":
+        status, actual = "pass", "UserAuthentication=1 (NLA required)"
+    elif value == "0":
+        status, actual = "fail", "UserAuthentication=0 (NLA disabled)"
+    else:
+        return check("NET-08", "Network", "RDP requires Network Level Authentication", "medium", "error",
+                      expected="UserAuthentication=1 (NLA required)",
+                      actual=f"Unexpected UserAuthentication value: {value!r}",
+                      remediation="Enable 'Require NLA' in System Properties > Remote, or via Group Policy",
+                      reference="CIS 5.2.4 / NIST IA-2")
+    return check("NET-08", "Network", "RDP requires Network Level Authentication", "medium", status,
+                  expected="UserAuthentication=1 (NLA required)", actual=actual,
                   remediation="Enable 'Require NLA' in System Properties > Remote, or via Group Policy",
                   reference="CIS 5.2.4 / NIST IA-2")
 
 
 def check_insecure_services():
-    out = run_ps("Get-Service -Name Telnet -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status")
-    status = "fail" if out.strip() == "Running" else "pass"
+    # Marker distinguishes "Telnet not installed" (pass) from a failed
+    # service query (error). Absence of the Telnet service is itself the
+    # passing state; a failed query proves nothing.
+    out = run_ps("Get-Service -Name Telnet -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status; Write-Output 'SVC-ENUM-OK'")
+    lines, ok = _strip_marker(out, "SVC-ENUM-OK")
+    if not ok:
+        return check("NET-05", "Network", "Insecure legacy services disabled", "high", "error",
+                      expected="Telnet service not running",
+                      actual="Service enumeration failed (no output)",
+                      remediation="Run as Administrator and check Get-Service Telnet",
+                      reference="CIS 2.1 / NIST CM-7")
+    status = "fail" if any(l.strip() == "Running" for l in lines) else "pass"
     return check("NET-05", "Network", "Insecure legacy services disabled", "high", status,
-                  expected="Telnet service not running", actual=(out or "not installed"),
+                  expected="Telnet service not running", actual=(", ".join(lines) or "not installed"),
                   remediation="Stop-Service Telnet; Set-Service Telnet -StartupType Disabled",
                   reference="CIS 2.1 / NIST CM-7")
 
@@ -360,41 +687,91 @@ def check_insecure_services():
 # ---------------------------------------------------------------------------
 def check_audit_logging():
     out = run_ps("(auditpol /get /category:* | Select-String 'Logon' | Out-String)")
-    status = "pass" if "Success and Failure" in out or "Success" in out else "warn"
+    if not out.strip():
+        return check("LOG-01", "Logging", "Audit logging service enabled", "high", "error",
+                      expected="Advanced audit policy captures Logon events",
+                      actual="auditpol query returned no output",
+                      remediation="Run as Administrator and check 'auditpol /get /category:*'",
+                      reference="CIS 4.1.1 / NIST AU-2")
+    status = "pass" if "Success and Failure" in out or "Success" in out else "fail"
     return check("LOG-01", "Logging", "Audit logging service enabled", "high", status,
-                  expected="Advanced audit policy captures Logon events", actual=(out.strip()[:150] or "unavailable"),
+                  expected="Advanced audit policy captures Logon events", actual=out.strip()[:150],
                   remediation="Enable Logon/Logoff auditing via 'auditpol /set /subcategory:Logon /success:enable /failure:enable'",
                   reference="CIS 4.1.1 / NIST AU-2")
 
 
 def check_security_log():
     out = run_ps("(Get-WinEvent -ListLog Security).RecordCount")
-    status = "pass" if out.strip().isdigit() and int(out.strip()) > 0 else "fail"
+    if not out.strip():
+        return check("LOG-02", "Logging", "Authentication events are logged", "high", "error",
+                      expected="Security event log active and populated",
+                      actual="Security log record count could not be read",
+                      remediation="Run as Administrator and ensure the Security event log service is running",
+                      reference="CIS 4.1.3 / NIST AU-2")
+    try:
+        count = int(out.strip())
+    except ValueError:
+        return check("LOG-02", "Logging", "Authentication events are logged", "high", "error",
+                      expected="Security event log active and populated",
+                      actual=f"Unparsable Security log record count: {out.strip()!r}",
+                      remediation="Ensure the Security event log service is running and not disabled",
+                      reference="CIS 4.1.3 / NIST AU-2")
+    status = "pass" if count > 0 else "fail"
     return check("LOG-02", "Logging", "Authentication events are logged", "high", status,
-                  expected="Security event log active and populated", actual=(f"{out.strip()} records" if out.strip() else "unavailable"),
+                  expected="Security event log active and populated", actual=f"{count} records",
                   remediation="Ensure the Security event log service is running and not disabled",
                   reference="CIS 4.1.3 / NIST AU-2")
 
 
 def check_log_retention():
-    out = run_ps("(Get-WinEvent -ListLog Security).MaximumSizeInBytes")
+    # NOTE: log size is only a PROXY for 90-day retention — a large log
+    # with circular overwrite can still truncate early on a busy host, and
+    # Windows has no single "retain N days" setting for the Security log.
+    # The check therefore requires both an adequate size (>= 196MB) and a
+    # non-circular retention mode (Retain/AutoBackup); size alone with
+    # circular overwrite is only a warn.
+    size_out = run_ps("(Get-WinEvent -ListLog Security -ErrorAction SilentlyContinue).MaximumSizeInBytes")
+    if not size_out.strip():
+        return check("LOG-03", "Logging", "Log rotation and retention configured", "medium", "error",
+                      expected="Security log max size >= 196MB with non-circular retention",
+                      actual="Security log maximum size could not be read",
+                      remediation="Run as Administrator and check Get-WinEvent -ListLog Security",
+                      reference="CIS 4.2 / NIST AU-11")
     try:
-        size_mb = int(out.strip()) / (1024 * 1024)
+        size_mb = int(size_out.strip()) / (1024 * 1024)
     except ValueError:
-        size_mb = 0
-    status = "pass" if size_mb >= 196 else "warn"
+        return check("LOG-03", "Logging", "Log rotation and retention configured", "medium", "error",
+                      expected="Security log max size >= 196MB with non-circular retention",
+                      actual=f"Unparsable Security log maximum size: {size_out.strip()!r}",
+                      remediation="Increase Security log max size via Event Viewer > Properties",
+                      reference="CIS 4.2 / NIST AU-11")
+    mode = run_ps("(Get-WinEvent -ListLog Security -ErrorAction SilentlyContinue).LogMode").strip()
+    if size_mb >= 196 and mode in ("Retain", "AutoBackup"):
+        status, actual = "pass", f"Security log max size {size_mb:.0f}MB, LogMode={mode}"
+    elif size_mb >= 196:
+        status, actual = "warn", f"Security log max size {size_mb:.0f}MB but LogMode={mode or 'unknown'} (circular overwrite may truncate before 90 days)"
+    else:
+        status, actual = "fail", f"Security log max size {size_mb:.0f}MB below 196MB (LogMode={mode or 'unknown'})"
     return check("LOG-03", "Logging", "Log rotation and retention configured", "medium", status,
-                  expected="Security log max size >= 196MB", actual=f"{size_mb:.0f}MB",
-                  remediation="Increase Security log max size via Event Viewer > Properties",
+                  expected="Security log max size >= 196MB with non-circular retention", actual=actual,
+                  remediation="Increase Security log max size via Event Viewer > Properties and set retention to Retain/AutoBackup",
                   reference="CIS 4.2 / NIST AU-11")
 
 
 def check_log_access():
     out = run_ps("(Get-Acl 'C:\\Windows\\System32\\winevt\\Logs\\Security.evtx').AccessToString")
+    if not out.strip():
+        # Old code passed here: "Everyone" not in "" is True. Empty output
+        # proves nothing — the ACL could not be read.
+        return check("LOG-04", "Logging", "Log file permissions restricted", "medium", "error",
+                      expected="Security.evtx not accessible to 'Everyone'",
+                      actual="Security.evtx ACL could not be read",
+                      remediation="Run as Administrator and check the ACL on %SystemRoot%\\System32\\winevt\\Logs\\Security.evtx",
+                      reference="CIS 4.2.4 / NIST AU-9")
     restricted = "Everyone" not in out
     status = "pass" if restricted else "fail"
     return check("LOG-04", "Logging", "Log file permissions restricted", "medium", status,
-                  expected="Security.evtx not accessible to 'Everyone'", actual=(out[:150] or "unavailable"),
+                  expected="Security.evtx not accessible to 'Everyone'", actual=out[:150],
                   remediation="Restrict ACLs on the event log directory to SYSTEM/Administrators",
                   reference="CIS 4.2.4 / NIST AU-9")
 
@@ -403,32 +780,52 @@ def check_log_access():
 # System checks
 # ---------------------------------------------------------------------------
 def check_updates():
+    # SECURITY updates only: count updates whose Categories include
+    # "Security Updates" (Windows Update Agent search API). The old code
+    # counted every pending software update, and returned "warn" when the
+    # search itself was unavailable — that is unevaluated, not a warning.
     out = run_ps(
-        "(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()."
-        "Search(\"IsInstalled=0 and Type='Software'\").Updates.Count"
+        "($s=(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()."
+        "Search(\"IsInstalled=0 and Type='Software'\").Updates; "
+        "($s | Where-Object {$_.Categories | Where-Object {$_.Name -eq 'Security Updates'}}).Count)"
     )
+    if not out.strip():
+        return check("SYS-01", "System", "System is fully patched", "critical", "unevaluated",
+                      expected="0 pending security updates",
+                      actual="Windows Update search unavailable (may require elevation / WSUS policy)",
+                      remediation="Check Windows Update manually via Settings > Windows Update",
+                      reference="CIS 1.1 / NIST SI-2")
     try:
         pending = int(out.strip())
     except ValueError:
-        pending = -1
-    if pending < 0:
-        return check("SYS-01", "System", "System is fully patched", "critical", "warn",
-                      actual="Update search unavailable (may require elevation / WSUS policy)",
+        return check("SYS-01", "System", "System is fully patched", "critical", "error",
+                      expected="0 pending security updates",
+                      actual=f"Unparsable pending security-update count: {out.strip()!r}",
                       remediation="Check Windows Update manually via Settings > Windows Update",
                       reference="CIS 1.1 / NIST SI-2")
     status = "pass" if pending == 0 else ("warn" if pending <= 5 else "fail")
     return check("SYS-01", "System", "System is fully patched", "critical", status,
-                  expected="0 pending security updates", actual=f"{pending} pending updates",
-                  remediation="Install all pending updates via Windows Update",
+                  expected="0 pending security updates", actual=f"{pending} pending security updates",
+                  remediation="Install all pending security updates via Windows Update",
                   reference="CIS 1.1 / NIST SI-2")
 
 
 def check_unnecessary_services():
     out = run_ps("(Get-Service | Where-Object {$_.Status -eq 'Running'}).Count")
+    if not out.strip():
+        return check("SYS-02", "System", "No unnecessary services running", "medium", "error",
+                      expected="Reasonable running-service count for the host's role",
+                      actual="Running-service enumeration failed (no output)",
+                      remediation="Run as Administrator and check Get-Service",
+                      reference="CIS 2.2 / NIST CM-7")
     try:
         count = int(out.strip())
     except ValueError:
-        count = 0
+        return check("SYS-02", "System", "No unnecessary services running", "medium", "error",
+                      expected="Reasonable running-service count for the host's role",
+                      actual=f"Unparsable running-service count: {out.strip()!r}",
+                      remediation="Review running services and disable anything not required",
+                      reference="CIS 2.2 / NIST CM-7")
     status = "pass" if count <= 80 else ("warn" if count <= 120 else "fail")
     return check("SYS-02", "System", "No unnecessary services running", "medium", status,
                   expected="Reasonable running-service count for the host's role", actual=f"{count} running services",
@@ -439,9 +836,11 @@ def check_unnecessary_services():
 def check_sam_permissions():
     out = run_ps("(Get-Acl 'C:\\Windows\\System32\\config\\SAM' -ErrorAction SilentlyContinue).AccessToString")
     if not out:
-        return check("SYS-03", "System", "Sensitive file permissions restricted", "high", "warn",
-                      actual="SAM hive not directly accessible while OS is running (expected)",
-                      remediation="", reference="CIS 6.1 / NIST AC-6")
+        return check("SYS-03", "System", "Sensitive file permissions restricted", "high", "unevaluated",
+                      expected="SAM hive not accessible to 'Everyone'",
+                      actual="SAM hive not directly accessible while OS is running (expected — the live hive is locked)",
+                      remediation="Verify the SAM ACL offline or via the registry ACL instead",
+                      reference="CIS 6.1 / NIST AC-6")
     restricted = "Everyone" not in out
     status = "pass" if restricted else "fail"
     return check("SYS-03", "System", "Sensitive file permissions restricted", "high", status,
@@ -452,13 +851,24 @@ def check_sam_permissions():
 
 def check_screen_lock():
     out = run_ps("(Get-ItemProperty 'HKCU:\\Control Panel\\Desktop' -Name ScreenSaveTimeOut -ErrorAction SilentlyContinue).ScreenSaveTimeOut")
+    if not out.strip():
+        return check("SYS-04", "System", "Automatic screen lock / session timeout configured", "low", "error",
+                      expected="Screen saver timeout <= 900s with lock enabled",
+                      actual="ScreenSaveTimeOut could not be read (not set or registry query failed)",
+                      remediation="Configure screen lock timeout via Settings > Personalization > Lock screen",
+                      reference="CIS 1.9 / NIST AC-11")
     try:
         seconds = int(out.strip())
     except ValueError:
-        seconds = 0
-    status = "pass" if 0 < seconds <= 900 else "warn"
+        return check("SYS-04", "System", "Automatic screen lock / session timeout configured", "low", "error",
+                      expected="Screen saver timeout <= 900s with lock enabled",
+                      actual=f"Unparsable ScreenSaveTimeOut value: {out.strip()!r}",
+                      remediation="Configure screen lock timeout via Settings > Personalization > Lock screen",
+                      reference="CIS 1.9 / NIST AC-11")
+    # 0 means "never" — that is a fail, not "not set"; 1–900s passes.
+    status = "pass" if 0 < seconds <= 900 else "fail"
     return check("SYS-04", "System", "Automatic screen lock / session timeout configured", "low", status,
-                  expected="Screen saver timeout <= 900s with lock enabled", actual=(f"{seconds}s" if seconds else "not set"),
+                  expected="Screen saver timeout <= 900s with lock enabled", actual=f"{seconds}s",
                   remediation="Configure screen lock timeout via Settings > Personalization > Lock screen",
                   reference="CIS 1.9 / NIST AC-11")
 
@@ -495,7 +905,7 @@ def main():
     print(f"Security Policy Compliance Checker — Windows Agent v{AGENT_VERSION}")
     print(f"Device: {DEVICE_ID}  |  Backend: {BACKEND_URL}")
     if not is_admin():
-        print("[i] Not running elevated — some checks will report WARNING instead of a definitive result.")
+        print("[i] Not running elevated — some checks will report \"unevaluated\" instead of a definitive result.")
         print("[i] For a complete scan, right-click PowerShell/cmd and 'Run as Administrator'.")
 
     while True:

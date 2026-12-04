@@ -1,6 +1,12 @@
+import hashlib
 import os
 
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_templates")
+
+
+def script_checksum(script: str) -> str:
+    """SHA256 hex digest of a generated agent script, for download verification."""
+    return hashlib.sha256(script.encode("utf-8")).hexdigest()
 
 
 def build_agent_script(os_type: str, device_id: str, token: str, backend_url: str) -> str:

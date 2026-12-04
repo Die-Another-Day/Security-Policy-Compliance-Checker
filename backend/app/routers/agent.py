@@ -1,10 +1,11 @@
 import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..database import get_db
 from .. import models, schemas
+from ..rules import CONTROL_SET_VERSION, canonical_check, canonical_ids_for_os
 from ..security import get_device_from_auth
 from ..scoring import score_results
 
@@ -38,6 +39,29 @@ def submit_scan(
     device: models.Device = Depends(get_device_from_auth),
     db: Session = Depends(get_db),
 ):
+    # --- C1: enforce the canonical control set for this device's OS ---
+    canonical_ids = canonical_ids_for_os(device.os_type)
+    submitted_ids = [r.check_id for r in payload.results]
+
+    unknown = sorted({cid for cid in submitted_ids if cid not in canonical_ids})
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown check_id(s) for os '{device.os_type}': {', '.join(unknown)}",
+        )
+    duplicates = sorted({cid for cid in submitted_ids if submitted_ids.count(cid) > 1})
+    if duplicates:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Duplicate check_id(s) in submission: {', '.join(duplicates)}",
+        )
+    missing = sorted(canonical_ids - set(submitted_ids))
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Missing canonical check(s) for os '{device.os_type}': {', '.join(missing)}",
+        )
+
     if payload.hostname:
         device.hostname = payload.hostname
     if payload.os_details:
@@ -52,41 +76,40 @@ def submit_scan(
         device_id=device.id,
         status="completed",
         completed_at=datetime.datetime.utcnow(),
+        control_set_version=CONTROL_SET_VERSION,
     )
     db.add(scan)
     db.flush()  # get scan.id
 
-    passed = failed = warned = errored = 0
+    # Canonical fields (title/severity/category/reference/remediation)
+    # come from the server registry, never from the agent's strings.
+    # Only expected/actual (the agent's observed evidence) are trusted.
     for r in payload.results:
+        canonical = canonical_check(r.check_id)
         cr = models.CheckResult(
             scan_id=scan.id,
-            category=r.category,
+            category=canonical["category"],
             check_id=r.check_id,
-            title=r.title,
-            severity=r.severity,
+            title=canonical["title"],
+            severity=canonical["severity"],
             status=r.status,
             expected=r.expected,
             actual=r.actual,
-            remediation=r.remediation,
-            reference=r.reference,
+            remediation=canonical["remediation"],
+            reference=canonical["reference"],
         )
         db.add(cr)
-        if r.status == "pass":
-            passed += 1
-        elif r.status == "fail":
-            failed += 1
-        elif r.status == "warn":
-            warned += 1
-        else:
-            errored += 1
 
-    score, risk = score_results(payload.results)
+    # Score against the FULL canonical set for this OS: only "pass"
+    # earns credit; warn/error/fail/unevaluated earn 0.
+    score, risk, counts = score_results(payload.results, os_type=device.os_type)
 
-    scan.total_checks = len(payload.results)
-    scan.passed_checks = passed
-    scan.failed_checks = failed
-    scan.warning_checks = warned
-    scan.error_checks = errored
+    scan.total_checks = counts["total"]
+    scan.passed_checks = counts["pass"]
+    scan.failed_checks = counts["fail"]
+    scan.warning_checks = counts["warn"]
+    scan.error_checks = counts["error"]
+    scan.unevaluated_checks = counts["unevaluated"]
     scan.overall_score = score
     scan.risk_level = risk
 

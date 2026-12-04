@@ -16,6 +16,7 @@
     <a href="index.html">Welcome</a>
     <a href="dashboard.html" class="active">Dashboard</a>
     <a href="add-device.html">Add Device</a>
+    <a href="#" data-logout>Log out</a>
   </div>
 </div>
 
@@ -33,53 +34,99 @@
       <div class="empty">Loading devices…</div>
     </div>
   </div>
+
+  <div class="muted" style="margin-top:16px; font-size:12px;">
+    Control set v2.0.0 — 31 controls, 8 categories.
+  </div>
 </div>
 
 <script src="js/config.js"></script>
 <script src="js/api.js"></script>
+<script src="js/auth.js"></script>
 <script>
+if (!Auth.requireAuth()) throw new Error("redirecting to login");
+
+const RISK_LEVELS = ["Low", "Medium", "High", "Critical"];
+
+function setStatusPill(pill, status) {
+  pill.className = "pill " + (status === "connected" ? "pill-connected" : status === "pending" ? "pill-pending" : "pill-disconnected");
+  pill.textContent = "";
+  pill.appendChild(el("span", "dot"));
+  pill.appendChild(document.createTextNode(
+    status === "connected" ? "🟢 Connected" : status === "pending" ? "⏳ Pending" : "⚪ Disconnected"));
+}
+
+function emptyState(icon, text, linkHref, linkText) {
+  const box = el("div", "empty");
+  box.appendChild(el("div", "icon", icon));
+  box.appendChild(document.createTextNode(text));
+  box.appendChild(document.createElement("br"));
+  const link = el("a", null, linkText);
+  link.href = linkHref;
+  box.appendChild(link);
+  return box;
+}
+
 async function loadDevices() {
   const list = document.getElementById("device-list");
   let devices;
   try {
     devices = await Api.listDevices();
   } catch (e) {
-    list.innerHTML = `<div class="empty">Could not reach the backend at <code class="inline">${API_BASE}</code>.<br>Is it running?</div>`;
+    list.textContent = "";
+    const box = el("div", "empty");
+    box.appendChild(document.createTextNode("Could not reach the backend at "));
+    const code = el("code", "inline", API_BASE);
+    box.appendChild(code);
+    box.appendChild(document.createElement("br"));
+    box.appendChild(document.createTextNode("Is it running?"));
+    list.appendChild(box);
     return;
   }
 
   if (devices.length === 0) {
-    list.innerHTML = `<div class="empty"><div class="icon">🖥️</div>No devices yet.<br><a href="add-device.html">Add your first device →</a></div>`;
+    list.textContent = "";
+    list.appendChild(emptyState("🖥️", "No devices yet.", "add-device.html", "Add your first device →"));
     return;
   }
 
   const rows = await Promise.all(devices.map(async d => {
-    let latestScoreHtml = `<span class="muted">No scans yet</span>`;
+    const row = el("div", "device-row");
+    const left = el("div");
+    const nameLine = el("div", "device-name");
+    nameLine.appendChild(document.createTextNode(d.name + " "));
+    nameLine.appendChild(el("span", "device-id", d.id));
+    left.appendChild(nameLine);
+
+    const meta = el("div", "device-meta");
+    meta.appendChild(document.createTextNode(`${d.os_details || d.os_type} · last seen ${timeAgo(d.last_seen)} · `));
+    let scoreNode = el("span", "muted", "No scans yet");
     try {
       const scans = await Api.listScans(d.id);
       if (scans.length > 0) {
         const s = scans[0];
-        latestScoreHtml = `<span class="risk-chip risk-${s.risk_level}">${s.overall_score}% · ${s.risk_level} risk</span>`;
+        const level = RISK_LEVELS.includes(s.risk_level) ? s.risk_level : "Low";
+        scoreNode = el("span", `risk-chip risk-${level}`,
+          `${s.overall_score}% · ${s.risk_level} risk`);
       }
     } catch (e) {}
+    meta.appendChild(scoreNode);
+    left.appendChild(meta);
+    row.appendChild(left);
 
-    const pillClass = d.status === "connected" ? "pill-connected" : d.status === "pending" ? "pill-pending" : "pill-disconnected";
-    const pillLabel = d.status === "connected" ? "🟢 Connected" : d.status === "pending" ? "⏳ Pending" : "⚪ Disconnected";
-
-    return `
-    <div class="device-row">
-      <div>
-        <div class="device-name">${d.name} <span class="device-id">${d.id}</span></div>
-        <div class="device-meta">${d.os_details || d.os_type} &middot; last seen ${timeAgo(d.last_seen)} &middot; ${latestScoreHtml}</div>
-      </div>
-      <div class="device-actions">
-        <span class="pill ${pillClass}"><span class="dot"></span>${pillLabel}</span>
-        <a class="btn btn-secondary" href="device.html?id=${d.id}">View →</a>
-      </div>
-    </div>`;
+    const actions = el("div", "device-actions");
+    const pill = el("span", "pill pill-pending");
+    setStatusPill(pill, d.status);
+    actions.appendChild(pill);
+    const view = el("a", "btn btn-secondary", "View →");
+    view.href = `device.html?id=${encodeURIComponent(d.id)}`;
+    actions.appendChild(view);
+    row.appendChild(actions);
+    return row;
   }));
 
-  list.innerHTML = rows.join("");
+  list.textContent = "";
+  rows.forEach(r => list.appendChild(r));
 }
 
 loadDevices();

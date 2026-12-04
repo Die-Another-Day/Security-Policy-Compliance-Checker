@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Log in — Security Policy Compliance Checker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand"><div class="mark">SP</div>Security Policy Compliance Checker<span class="tagline">v1.0.0</span></div>
+  <div class="topnav">
+    <a href="index.html">Welcome</a>
+  </div>
+</div>
+
+<div class="shell" style="max-width:480px; padding-top:64px;">
+  <div class="card">
+    <div class="card-title" id="auth-title">Log in</div>
+    <div class="card-subtitle" id="auth-subtitle">Sign in to manage your devices and scans.</div>
+
+    <div style="margin-top:22px;">
+      <div class="field">
+        <label for="email">Email</label>
+        <input type="email" id="email" placeholder="you@example.com" autocomplete="email" />
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input type="password" id="password" placeholder="Your password" autocomplete="current-password" />
+      </div>
+      <div class="field" id="confirm-field" style="display:none;">
+        <label for="password-confirm">Confirm password</label>
+        <input type="password" id="password-confirm" placeholder="Repeat your password" autocomplete="new-password" />
+      </div>
+      <button class="btn btn-primary btn-block" id="submit-btn">Log in</button>
+      <p class="muted" style="margin-top:16px; text-align:center; font-size:13px;">
+        <span id="toggle-text">No account yet?</span>
+        <a href="#" id="toggle-mode">Create one</a>
+      </p>
+      <p class="muted" style="text-align:center; font-size:12px;">Your session is stored only for this tab and cleared when it closes.</p>
+    </div>
+  </div>
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/api.js"></script>
+<script src="js/auth.js"></script>
+<script>
+let mode = "login"; // "login" | "register"
+
+const titleEl = document.getElementById("auth-title");
+const subtitleEl = document.getElementById("auth-subtitle");
+const submitBtn = document.getElementById("submit-btn");
+const toggleText = document.getElementById("toggle-text");
+const toggleMode = document.getElementById("toggle-mode");
+const confirmField = document.getElementById("confirm-field");
+
+function setMode(next) {
+  mode = next;
+  const isRegister = mode === "register";
+  titleEl.textContent = isRegister ? "Create account" : "Log in";
+  subtitleEl.textContent = isRegister
+    ? "Create an account to manage your devices and scans."
+    : "Sign in to manage your devices and scans.";
+  submitBtn.textContent = isRegister ? "Create account" : "Log in";
+  toggleText.textContent = isRegister ? "Already have an account?" : "No account yet?";
+  toggleMode.textContent = isRegister ? "Log in" : "Create one";
+  confirmField.style.display = isRegister ? "block" : "none";
+  document.getElementById("password").autocomplete = isRegister ? "new-password" : "current-password";
+}
+
+toggleMode.addEventListener("click", (e) => {
+  e.preventDefault();
+  setMode(mode === "login" ? "register" : "login");
+});
+
+async function submit() {
+  const email = document.getElementById("email").value.trim();
+  const password = document.getElementById("password").value;
+  if (!email || !password) { toast("Enter your email and password."); return; }
+  if (mode === "register") {
+    const confirm = document.getElementById("password-confirm").value;
+    if (password !== confirm) { toast("Passwords do not match."); return; }
+  }
+  submitBtn.disabled = true;
+  submitBtn.textContent = mode === "register" ? "Creating account…" : "Logging in…";
+  try {
+    if (mode === "register") await Auth.register(email, password);
+    else await Auth.login(email, password);
+    toast(mode === "register" ? "Account created — welcome!" : "Logged in.");
+    Auth.redirectAfterLogin();
+  } catch (e) {
+    toast((mode === "register" ? "Could not create account: " : "Could not log in: ") + e.message);
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = mode === "register" ? "Create account" : "Log in";
+  }
+}
+
+submitBtn.addEventListener("click", submit);
+document.getElementById("password").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submit();
+});
+document.getElementById("email").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submit();
+});
+
+// Already signed in? Go straight to the dashboard.
+if (Auth.isAuthenticated()) Auth.redirectAfterLogin();
+</script>
+</body>
+</html>

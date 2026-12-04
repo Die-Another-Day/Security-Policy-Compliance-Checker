@@ -16,6 +16,7 @@
     <a href="index.html">Welcome</a>
     <a href="dashboard.html" class="active">Dashboard</a>
     <a href="add-device.html">Add Device</a>
+    <a href="#" data-logout>Log out</a>
   </div>
 </div>
 
@@ -38,8 +39,11 @@
       </div>
       <div style="text-align:right;">
         <button class="btn btn-primary" id="start-scan-btn">▶ Start Compliance Scan</button>
+        <button class="btn btn-secondary" id="rotate-token-btn" style="margin-top:8px;">Rotate device token</button>
       </div>
     </div>
+
+    <div id="token-slot"></div>
   </div>
 
   <div class="card">
@@ -52,9 +56,17 @@
 
 <script src="js/config.js"></script>
 <script src="js/api.js"></script>
+<script src="js/auth.js"></script>
 <script>
+if (!Auth.requireAuth()) throw new Error("redirecting to login");
+
 const deviceId = qs("id");
 if (!deviceId) window.location.href = "dashboard.html";
+
+// Rotated token: in-memory only, never stored. Cleared on dismiss.
+let rotatedToken = null;
+
+const RISK_LEVELS = ["Low", "Medium", "High", "Critical"];
 
 async function loadDevice() {
   const device = await Api.getDevice(deviceId);
@@ -64,10 +76,11 @@ async function loadDevice() {
     `${device.os_details || device.os_type} · Agent v${device.agent_version || "—"} · last seen ${timeAgo(device.last_seen)}`;
 
   const pill = document.getElementById("status-pill");
-  const pillClass = device.status === "connected" ? "pill-connected" : device.status === "pending" ? "pill-pending" : "pill-disconnected";
-  const pillLabel = device.status === "connected" ? "🟢 Connected" : device.status === "pending" ? "⏳ Never connected" : "⚪ Disconnected";
-  pill.className = "pill " + pillClass;
-  pill.innerHTML = `<span class="dot"></span>${pillLabel}`;
+  pill.className = "pill " + (device.status === "connected" ? "pill-connected" : device.status === "pending" ? "pill-pending" : "pill-disconnected");
+  pill.textContent = "";
+  pill.appendChild(el("span", "dot"));
+  pill.appendChild(document.createTextNode(
+    device.status === "connected" ? "🟢 Connected" : device.status === "pending" ? "⏳ Never connected" : "⚪ Disconnected"));
 
   const scanBtn = document.getElementById("start-scan-btn");
   scanBtn.disabled = device.status !== "connected";
@@ -79,22 +92,31 @@ async function loadDevice() {
 async function loadScans() {
   const scans = await Api.listScans(deviceId);
   const list = document.getElementById("scan-list");
+  list.textContent = "";
   if (scans.length === 0) {
-    list.innerHTML = `<div class="empty"><div class="icon">🔍</div>No scans yet. Click "Start Compliance Scan" once the agent is connected.</div>`;
+    const box = el("div", "empty");
+    box.appendChild(el("div", "icon", "🔍"));
+    box.appendChild(document.createTextNode('No scans yet. Click "Start Compliance Scan" once the agent is connected.'));
+    list.appendChild(box);
     return;
   }
-  list.innerHTML = scans.map(s => `
-    <div class="device-row">
-      <div>
-        <div class="device-name">${formatDate(s.started_at)}</div>
-        <div class="device-meta">${s.passed_checks}/${s.total_checks} passed &middot; ${s.failed_checks} failed &middot; ${s.warning_checks} warnings</div>
-      </div>
-      <div class="device-actions">
-        <span class="risk-chip risk-${s.risk_level}">${s.overall_score}% &middot; ${s.risk_level}</span>
-        <a class="btn btn-secondary" href="scan-result.html?id=${s.id}">View Report →</a>
-      </div>
-    </div>
-  `).join("");
+  for (const s of scans) {
+    const row = el("div", "device-row");
+    const left = el("div");
+    left.appendChild(el("div", "device-name", formatDate(s.started_at)));
+    left.appendChild(el("div", "device-meta",
+      `${s.passed_checks}/${s.total_checks} passed · ${s.failed_checks} failed · ${s.warning_checks} warnings`));
+    row.appendChild(left);
+
+    const actions = el("div", "device-actions");
+    const level = RISK_LEVELS.includes(s.risk_level) ? s.risk_level : "Low";
+    actions.appendChild(el("span", `risk-chip risk-${level}`, `${s.overall_score}% · ${s.risk_level}`));
+    const view = el("a", "btn btn-secondary", "View Report →");
+    view.href = `scan-result.html?id=${encodeURIComponent(s.id)}`;
+    actions.appendChild(view);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
 }
 
 document.getElementById("start-scan-btn").addEventListener("click", async () => {
@@ -104,6 +126,24 @@ document.getElementById("start-scan-btn").addEventListener("click", async () => 
     await refresh();
   } catch (e) {
     toast("Could not start scan: " + e.message);
+  }
+});
+
+document.getElementById("rotate-token-btn").addEventListener("click", async () => {
+  if (rotatedToken) { toast("A new token is already shown above — copy it before rotating again."); return; }
+  if (!confirm("Rotate this device's token? The old token stops working immediately and the agent will need the new one.")) return;
+  try {
+    const resp = await Api.rotateToken(deviceId);
+    rotatedToken = resp.token || resp.new_token;
+    if (!rotatedToken) throw new Error("Rotate response did not include a token.");
+    document.getElementById("token-slot").textContent = "";
+    showOneTimeToken(document.getElementById("token-slot"), rotatedToken, {
+      title: "New device token — shown once",
+      onDismiss: () => { rotatedToken = null; },
+    });
+    toast("Token rotated. Update the agent with the new token.");
+  } catch (e) {
+    toast("Could not rotate token: " + e.message);
   }
 });
 

@@ -16,6 +16,7 @@
     <a href="index.html">Welcome</a>
     <a href="dashboard.html">Dashboard</a>
     <a href="add-device.html">Add Device</a>
+    <a href="#" data-logout>Log out</a>
   </div>
 </div>
 
@@ -80,33 +81,44 @@
 
 <script src="js/config.js"></script>
 <script src="js/api.js"></script>
+<script src="js/auth.js"></script>
 <script>
+if (!Auth.requireAuth()) throw new Error("redirecting to login");
+
 const scanId = qs("id");
 if (!scanId) window.location.href = "dashboard.html";
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 62;
+const RISK_LEVELS = ["Low", "Medium", "High", "Critical"];
+const STATUS_MAP = {
+  pass: ["PASS", "badge-pass"],
+  fail: ["FAIL", "badge-fail"],
+  warn: ["WARN", "badge-warn"],
+  error: ["ERROR", "badge-error"],
+};
+const SEVERITY_LEVELS = ["critical", "high", "medium", "low"];
 
 function statusBadge(status) {
-  const map = { pass: ["PASS", "badge-pass"], fail: ["FAIL", "badge-fail"], warn: ["WARN", "badge-warn"], error: ["ERROR", "badge-error"] };
-  const [label, cls] = map[status] || [status.toUpperCase(), "badge-error"];
-  return `<span class="badge-status ${cls}">${label}</span>`;
+  const [label, cls] = STATUS_MAP[status] || [String(status).toUpperCase(), "badge-error"];
+  return el("span", `badge-status ${cls}`, label);
 }
 
 function severityBadge(sev) {
-  return `<span class="badge-severity sev-${sev}">${sev}</span>`;
+  const safe = SEVERITY_LEVELS.includes(sev) ? sev : "low";
+  return el("span", `badge-severity sev-${safe}`, sev);
 }
 
 async function load() {
   const scan = await Api.getScan(scanId);
-  document.getElementById("back-link").href = `device.html?id=${scan.device_id}`;
+  document.getElementById("back-link").href = `device.html?id=${encodeURIComponent(scan.device_id)}`;
   document.getElementById("scan-title").textContent = `Scan report — ${formatDate(scan.started_at)}`;
   document.getElementById("scan-subtitle").textContent = `Device ${scan.device_id} · ${scan.total_checks} checks evaluated`;
 
-  document.getElementById("export-json").href = Api.reportUrl(scanId, "json");
-  document.getElementById("export-json").target = "_blank";
-  document.getElementById("export-html").href = Api.reportUrl(scanId, "html");
-  document.getElementById("export-html").target = "_blank";
-  document.getElementById("export-pdf").href = Api.reportUrl(scanId, "pdf");
+  // Report exports are authenticated routes: download via an authorised
+  // fetch (a plain link cannot carry the Bearer token) — see Api.downloadReport.
+  document.getElementById("export-json").addEventListener("click", (e) => { e.preventDefault(); Api.downloadReport(scanId, "json").catch((err) => toast(err.message)); });
+  document.getElementById("export-html").addEventListener("click", (e) => { e.preventDefault(); Api.downloadReport(scanId, "html").catch((err) => toast(err.message)); });
+  document.getElementById("export-pdf").addEventListener("click", (e) => { e.preventDefault(); Api.downloadReport(scanId, "pdf").catch((err) => toast(err.message)); });
 
   const score = scan.overall_score || 0;
   document.getElementById("score-num").textContent = score + "%";
@@ -116,7 +128,10 @@ async function load() {
   ring.style.stroke = riskColors[scan.risk_level] || "#0e7c86";
   setTimeout(() => { ring.style.strokeDashoffset = offset; }, 100);
 
-  document.getElementById("risk-value").innerHTML = `<span class="risk-chip risk-${scan.risk_level}">${scan.risk_level}</span>`;
+  const riskValue = document.getElementById("risk-value");
+  riskValue.textContent = "";
+  const riskLevel = RISK_LEVELS.includes(scan.risk_level) ? scan.risk_level : "Low";
+  riskValue.appendChild(el("span", `risk-chip risk-${riskLevel}`, scan.risk_level));
   document.getElementById("passed-value").textContent = scan.passed_checks;
   document.getElementById("failed-value").textContent = scan.failed_checks;
   document.getElementById("warn-value").textContent = scan.warning_checks;
@@ -129,23 +144,45 @@ async function load() {
     groups[r.category].push(r);
   }
 
-  let rowsHtml = "";
+  const tbody = document.getElementById("check-tbody");
+  tbody.textContent = "";
   for (const category of order) {
-    rowsHtml += `<tr class="category-row"><td colspan="4">${category}</td></tr>`;
+    const catRow = document.createElement("tr");
+    catRow.className = "category-row";
+    const catCell = document.createElement("td");
+    catCell.colSpan = 4;
+    catCell.textContent = category;
+    catRow.appendChild(catCell);
+    tbody.appendChild(catRow);
+
     for (const r of groups[category]) {
-      rowsHtml += `
-        <tr>
-          <td><div style="font-weight:600;">${r.title}</div><div class="check-id">${r.check_id} · ${r.reference || ""}</div></td>
-          <td>${severityBadge(r.severity)}</td>
-          <td>${statusBadge(r.status)}</td>
-          <td>
-            ${r.actual ? `<div>${r.actual}</div>` : ""}
-            ${(r.status === "fail" || r.status === "warn") && r.remediation ? `<div class="check-remediation">→ ${r.remediation}</div>` : ""}
-          </td>
-        </tr>`;
+      const tr = document.createElement("tr");
+
+      const titleCell = document.createElement("td");
+      const titleDiv = el("div", null, r.title);
+      titleDiv.style.fontWeight = "600";
+      titleCell.appendChild(titleDiv);
+      titleCell.appendChild(el("div", "check-id", `${r.check_id} · ${r.reference || ""}`));
+      tr.appendChild(titleCell);
+
+      const sevCell = document.createElement("td");
+      sevCell.appendChild(severityBadge(r.severity));
+      tr.appendChild(sevCell);
+
+      const statusCell = document.createElement("td");
+      statusCell.appendChild(statusBadge(r.status));
+      tr.appendChild(statusCell);
+
+      const detailsCell = document.createElement("td");
+      if (r.actual) detailsCell.appendChild(el("div", null, r.actual));
+      if ((r.status === "fail" || r.status === "warn") && r.remediation) {
+        detailsCell.appendChild(el("div", "check-remediation", `→ ${r.remediation}`));
+      }
+      tr.appendChild(detailsCell);
+
+      tbody.appendChild(tr);
     }
   }
-  document.getElementById("check-tbody").innerHTML = rowsHtml;
 
   // Drift
   try {
@@ -154,16 +191,19 @@ async function load() {
       document.getElementById("drift-card").style.display = "block";
       const deltaSign = drift.score_delta > 0 ? "+" : "";
       document.getElementById("drift-subtitle").textContent =
-        `Compared to scan ${drift.previous_scan_id.slice(0,8)} · score change ${deltaSign}${drift.score_delta}%`;
+        `Compared to scan ${String(drift.previous_scan_id).slice(0, 8)} · score change ${deltaSign}${drift.score_delta}%`;
 
+      const ledger = document.getElementById("drift-ledger");
+      ledger.textContent = "";
       if (drift.changes.length === 0) {
-        document.getElementById("drift-ledger").innerHTML = `<div class="line meta"># No control changes since the previous scan.</div>`;
+        ledger.appendChild(el("div", "line meta", "# No control changes since the previous scan."));
       } else {
-        document.getElementById("drift-ledger").innerHTML = drift.changes.map(c => {
+        for (const c of drift.changes) {
           const cls = c.change === "improved" ? "plus" : "minus";
           const sign = c.change === "improved" ? "+" : "-";
-          return `<div class="line ${cls}">${sign} ${c.check_id}  ${c.previous_status.toUpperCase()} → ${c.current_status.toUpperCase()}   (${c.title})</div>`;
-        }).join("");
+          ledger.appendChild(el("div", `line ${cls}`,
+            `${sign} ${c.check_id}  ${String(c.previous_status).toUpperCase()} → ${String(c.current_status).toUpperCase()}   (${c.title})`));
+        }
       }
     }
   } catch (e) { /* no previous scan — ignore */ }

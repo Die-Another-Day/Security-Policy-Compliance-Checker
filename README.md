@@ -1,10 +1,10 @@
 # Security Policy Compliance Checker
 
 A full-stack, agent-based platform that scans Linux and Windows hosts
-against a 19-control security checklist mapped to CIS Benchmarks / NIST
-800-53, produces a **severity-weighted compliance score**, tracks
-**configuration drift** between scans, and exports the result as PDF, HTML,
-or JSON.
+against a 31-control security checklist in 8 categories (control set
+v2.0.0), mapped to CIS Benchmarks / NIST 800-53, produces a
+**severity-weighted compliance score**, tracks **configuration drift**
+between scans, and exports the result as PDF, HTML, or JSON.
 
 
 ## Live Demo
@@ -30,10 +30,12 @@ workflow:
 
 - **Severity-weighted scoring, not a flat percentage.** A disabled
   firewall (critical) and a missing screen-lock timeout (low) are not
-  equally important. `backend/app/scoring.py` weights every one of the 19
+  equally important. `backend/app/scoring.py` weights every one of the 31
   controls by severity (critical=10 … low=2) before computing the score,
   so the number on screen reflects actual risk, not just "how many boxes
-  are checked."
+  are checked." Only `pass` results earn credit — `warn` and `error`
+  (unevaluated) results earn 0. See `docs/THRESHOLDS.md` for the exact
+  bands, weights, and every numeric threshold the checks use.
 - **Configuration drift detection.** Every scan is automatically diffed
   against the *previous* scan for that device. The result is a compact,
   git-diff-style ledger — `+ AUTH-01 FAIL → PASS` / `- AUTH-05 PASS → FAIL`
@@ -62,7 +64,7 @@ security-compliance-checker/
 │   │   ├── database.py             SQLite/SQLAlchemy setup
 │   │   ├── models.py               Device, Scan, CheckResult tables
 │   │   ├── schemas.py              Pydantic request/response models
-│   │   ├── rules.py                The 19-control checklist definition
+│   │   ├── rules.py                The 31-control checklist definition (v2.0.0)
 │   │   ├── scoring.py              Severity-weighted scoring engine
 │   │   ├── security.py             Token hashing + agent auth dependency
 │   │   ├── reports.py              HTML + PDF report builders
@@ -95,14 +97,18 @@ security-compliance-checker/
 
 ---
 
-## 3. The checklist (19 controls, 4 categories)
+## 3. The checklist (31 controls, 8 categories, v2.0.0)
 
 | Category | Controls |
 |---|---|
-| **Authentication** | Password complexity · Password expiration · Account lockout · Root/Administrator login · Empty passwords · Unauthorized privileged accounts |
-| **Network** | Host firewall · Open listening ports · SSH/SMB/RDP hardening · Password-based remote auth · Legacy insecure services |
+| **Asset & Software Inventory** | Installed software inventory |
+| **Authentication** | Password complexity · Password expiration · Account lockout · Root/Administrator login · Empty passwords · Unauthorized privileged accounts · Default/system accounts · Local account inventory · Dormant accounts · Shared password hashes |
+| **Data Protection** | Disk encryption |
+| **Data Recovery** | Automated backup job |
 | **Logging** | Audit logging service · Authentication event logging · Log rotation/retention · Log file permissions |
-| **System** | Patch status · Unnecessary running services · Sensitive file permissions · Session/screen-lock timeout |
+| **Malware Defense** | Anti-malware deployed · Signature auto-update · Autorun/Autoplay disabled |
+| **Network** | Host firewall · Open listening ports · SSH hardening · Password-based remote auth · Legacy insecure services · DNS filtering |
+| **System** | Patch status · Unnecessary running services · Sensitive file permissions · Session/screen-lock timeout · Automatic OS patch management |
 
 Every control carries a severity (`critical` / `high` / `medium` / `low`)
 and a CIS Benchmark / NIST 800-53 reference — see `backend/app/rules.py`
@@ -143,13 +149,29 @@ Then open **http://localhost:8000** in a browser.
 
 ### Walking through the product (Live or Local)
 
+0. **Sign in** — v2.0.0 requires a user account: create one and sign in
+   first. All dashboard APIs require your JWT; without it the dashboard
+   will not load any devices. (Devices registered before v2.0.0 with no
+   owner are quarantined — see §6 — and must be re-registered under your
+   account.)
 1. **Welcome page** (`/`) — click **Add Device**.
 2. **Add Device** — name the host, pick Linux or Windows, confirm the
    backend URL (defaults to `http://localhost:8000`, correct for local
    testing), click **Register Device**. You'll get an Agent ID (e.g.
    `DEV-001`) and a **Download Security Agent** button.
-3. Download the script and run it **on the machine you want to scan** —
-   for local testing that can just be this same machine:
+3. Download the script and **verify its checksum before running it** —
+   the dashboard shows the expected SHA256 next to the download button:
+   ```bash
+   # Linux
+   sha256sum ~/Downloads/agent_linux.py
+
+   # Windows (PowerShell)
+   Get-FileHash ~/Downloads/agent_windows.py -Algorithm SHA256
+   ```
+   The printed hash must match the one shown on the download page
+   exactly. If it does not, delete the file and re-download — do not run
+   it. Then run it **on the machine you want to scan** — for local
+   testing that can just be this same machine:
    ```bash
    # Linux
    sudo python3 ~/Downloads/agent_linux.py     # sudo = complete results
@@ -162,7 +184,7 @@ Then open **http://localhost:8000** in a browser.
    status flips to **🟢 Connected**.
 4. Go to the **Dashboard**, open the device, click **▶ Start Compliance
    Scan**. The running agent picks up the request on its next heartbeat
-   (≈5s), runs all 19 checks, and submits results.
+   (≈5s), runs all 31 checks, and submits results.
 5. Click **View Report** — see the weighted score ring, risk level,
    full checklist with remediation guidance, and (from the second scan
    onward) the **drift ledger** showing what changed since last time.
@@ -251,6 +273,13 @@ The included `Dockerfile` works as-is on any container-based PaaS:
 point it at this repo, set the port to `8000`, and (optionally) attach a
 managed Postgres instance via `DATABASE_URL`.
 
+**Render (recommended path):** a `render.yaml` Blueprint is included.
+Connect it in the Render dashboard and it provisions the web service
+plus a managed Postgres database, with `DATABASE_URL` and `JWT_SECRET`
+wired automatically. Full click-by-click steps, verification, and the
+free-tier backup/expiry notes are in
+[`docs/RENDER_DEPLOY.md`](docs/RENDER_DEPLOY.md).
+
 **After deploying**, remember to regenerate agent downloads with the
 real public backend URL (the "Backend URL" field on the Add Device page)
 so agents on remote hosts point at your deployed server, not
@@ -263,13 +292,30 @@ so agents on remote hosts point at your deployed server, not
 This is a portfolio-grade / internal-tool-grade implementation. Before
 using it beyond local testing or a trusted internal network:
 
+- **User accounts (JWT) — v2.0.0.** The dashboard APIs now require a
+  signed-in user: every device belongs to the user who registered it, and
+  a user can only see and manage their own devices. Devices created
+  before v2.0.0 that have no owner are **quarantined** — they are hidden
+  from every dashboard and their agents cannot submit scans until the
+  device is re-registered under a user account. Sign-in issues a JWT
+  (signed with `JWT_SECRET`); the frontend keeps it in `sessionStorage`
+  only, so it does not persist across browser sessions.
 - **Agent tokens** are stored as salted PBKDF2-SHA256 hashes (never
   plaintext) and are shown to the browser exactly once, at device
-  creation. There is currently no token rotation/revocation UI beyond
-  deleting the device — add one if agents will live for a long time.
-- **CORS is wide open** (`allow_origins=["*"]`) for local development
-  convenience. Restrict `app/main.py`'s `CORSMiddleware` to your actual
-  frontend origin before deploying publicly.
+  creation (also `sessionStorage` only — refresh the page and it is
+  gone). **Device tokens expire after 90 days.** Rotate a token with
+  `POST /api/devices/{id}/rotate-token` — rotation immediately invalidates
+  the old token and returns a new show-once token; re-download the agent
+  afterwards, since the script embeds the token. Deleting the device
+  revokes its token immediately.
+- **CORS is restricted to the deployed frontend origin.**
+  `app/main.py` sets
+  `allow_origins=["https://compliancity.vercel.app"]` — only the Vercel
+  frontend may call the API cross-origin. Local development uses the
+  same-origin setup (the backend serves the frontend itself), so no
+  extra origin is needed there. Do not widen this list without a reason;
+  a second frontend origin must be added deliberately, not by opening it
+  to `*`.
 - **No TLS by default.** Agent tokens travel in an `Authorization`
   header — put this behind HTTPS (see the Caddy/Nginx example above)
   before running it across an untrusted network.
@@ -291,6 +337,7 @@ using it beyond local testing or a trusted internal network:
 | GET | `/api/devices/{id}` | Device detail |
 | DELETE | `/api/devices/{id}` | Remove a device |
 | POST | `/api/devices/{id}/start-scan` | Flag a pending scan for the next agent heartbeat |
+| POST | `/api/devices/{id}/rotate-token` | Rotate the device token (old token invalid immediately; new token shown once) |
 | POST | `/api/devices/{id}/agent-script` | Generate a ready-to-run agent script (requires the token) |
 | POST | `/api/agent/heartbeat` | Agent check-in (token-authenticated) |
 | POST | `/api/agent/scan` | Agent submits scan results (token-authenticated) |
@@ -298,10 +345,39 @@ using it beyond local testing or a trusted internal network:
 | GET | `/api/scans/{id}` | Full scan detail with all check results |
 | GET | `/api/scans/{id}/drift` | Diff against the previous scan |
 | GET | `/api/scans/{id}/report?format=pdf\|html\|json` | Export a report |
-| GET | `/api/rules` | The canonical 19-control checklist definition |
+| GET | `/api/rules` | The canonical 31-control checklist definition (v2.0.0) |
 
+All `/api/devices`, `/api/scans`, and `/api/rules` calls require a signed-in
+user (JWT in the `Authorization` header), except the agent endpoints
+(`/api/agent/*`), which authenticate with the per-device token instead.
 Interactive Swagger docs are always available at `/docs` while the
 backend is running.
+
+## Breaking changes in v2.0.0
+
+- **Auth is required on all dashboard APIs.** Anonymous access to
+  `/api/devices` and `/api/scans` is gone — sign in first. (`/api/rules`
+  and `/api/health` stay public: they expose only the static control
+  list and a liveness check.) Devices are owned per user; legacy
+  ownerless devices are quarantined and must be re-registered.
+- **Canonical-set enforcement.** Scan submissions are validated
+  server-side against the canonical 31-control set (`backend/app/rules.py`).
+  Submissions missing a canonical check, or containing unknown, duplicate
+  or wrong-OS check IDs, are rejected with `422`; wrong
+  categories/severities/titles in otherwise valid results are overwritten
+  from the canonical registry. **Agents older than v2.0.0 will have their
+  scans rejected** — re-download the agent from the dashboard after upgrading.
+- **`warn` / unevaluated results earn 0 credit.** Previously `warn`
+  earned half credit toward the score. Now only `pass` earns credit, so
+  scores may drop after upgrading even though nothing on the host changed.
+  See `docs/THRESHOLDS.md` §3.
+- **Device tokens expire after 90 days** and must be rotated
+  (`POST /api/devices/{id}/rotate-token`). An expired token returns `401`
+  on heartbeat/scan until rotated and the agent re-downloaded.
+- **Port is now 8000 everywhere.** `backend/run.py`, the `Dockerfile`
+  (`EXPOSE 8000`), `docker-compose.yml` (`8000:8000`), and
+  `start.sh` / `start.bat` all use port 8000. Anything still pointing at
+  the old port 8888 will fail to connect.
 
 ---
 
@@ -309,7 +385,8 @@ backend is running.
 
 - Scheduled/recurring scans (cron-style) instead of manual trigger only
 - Score trend chart across a device's full scan history
-- Multi-tenant auth (org accounts, RBAC) for a real SaaS deployment
+- Multi-tenant org accounts / RBAC for a real SaaS deployment (v2.0.0
+  added per-user JWT auth; organisations and roles are still future)
 - Slack/email webhook on drift regression of a critical control
 - macOS agent variant
 
